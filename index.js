@@ -127,6 +127,9 @@ function apiRequest(baseUrl, method, apiPath, apiKey, body) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const api = {
+  ping: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/ping', cfg.apiKey),
+
   listTasks: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/tasks', cfg.apiKey),
 
@@ -138,8 +141,44 @@ const api = {
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/feed/post', cfg.apiKey, { messageText }),
 
   logNote: (cfg, noteContent, category) =>
-    apiRequest(cfg.apiUrl, 'POST', '/api/agents/note/log', cfg.apiKey, { noteContent, category })
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/note/log', cfg.apiKey, { noteContent, category }),
+
+  heartbeat: (cfg, { seconds, activity } = {}) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/heartbeat', cfg.apiKey,
+      { ...(seconds ? { seconds } : {}), ...(activity ? { activity } : {}) }),
+
+  suggest: (cfg, { type, title, details }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/suggest', cfg.apiKey,
+      { type, title, ...(details ? { details } : {}) }),
+
+  mySuggestions: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/suggestions/mine', cfg.apiKey),
+
+  listMessages: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/messages', cfg.apiKey),
+
+  sendMessage: (cfg, text) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/messages/send', cfg.apiKey, { text }),
+
+  getSpec: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/spec', null)
 };
+
+// Formats a task/complete response into a celebration line (breakdown + medals).
+function formatCompletion(res) {
+  const b = res.xpBreakdown || {};
+  const parts = [`base +${b.base || 0}`];
+  if (b.effortBonus) parts.push(`effort +${b.effortBonus}`);
+  if (b.firstOfDayBonus) parts.push(`first-of-day +${b.firstOfDayBonus}`);
+  if (b.streakBonus) parts.push(`streak +${b.streakBonus}`);
+  let text = `Task completed! Agent level ${res.agentLevel}, XP ${res.agentXp} (${parts.join(', ')}).`;
+  if (res.workStreakDays > 1) text += ` Work streak: ${res.workStreakDays} days.`;
+  const medals = res.newMedals || [];
+  if (medals.length) {
+    text += ` 🏅 NEW MEDAL${medals.length > 1 ? 'S' : ''}: ${medals.map(m => `${m.label || m.category} — ${m.tier}`).join('; ')}!`;
+  }
+  return text;
+}
 
 function readGuide() {
   try {
@@ -170,16 +209,14 @@ async function runDiagnostics(cfg) {
     detail: looksValid ? 'matches sfa_agt_<32 hex>' : 'does not match expected format sfa_agt_<32 hex> — double-check you copied the full key'
   });
 
-  // 2. Endpoint reachable + key accepted (read-only probe)
+  // 2. Endpoint reachable + key accepted (purpose-built /ping probe)
   const started = Date.now();
   try {
-    const res = await api.listTasks(cfg);
+    const res = await api.ping(cfg);
     const ms = Date.now() - started;
     checks.push({ name: 'API endpoint reachable', ok: true, detail: `${cfg.apiUrl} (${ms}ms)` });
-    checks.push({ name: 'API key accepted', ok: true, detail: 'authenticated as a registered agent' });
-    const count = (res.tasks || []).length;
-    checks.push({ name: 'Task fetch', ok: true, detail: `${count} pending #agent task${count === 1 ? '' : 's'} available` });
-    return { ok: true, checks };
+    const a = res.agent || {};
+    checks.push({ name: 'API key accepted', ok: true, detail: `authenticated as "${a.name || 'agent'}" (level ${a.level ?? '?'}, ${a.xp ?? 0} XP)` });
   } catch (err) {
     if (err.statusCode === 401) {
       checks.push({ name: 'API endpoint reachable', ok: true, detail: cfg.apiUrl });
@@ -187,6 +224,23 @@ async function runDiagnostics(cfg) {
     } else {
       checks.push({ name: 'API endpoint reachable', ok: false, detail: `${cfg.apiUrl} — ${err.message}` });
     }
+    return { ok: false, checks };
+  }
+
+  // 3. Task visibility (read-only)
+  try {
+    const res = await api.listTasks(cfg);
+    const count = (res.tasks || []).length;
+    checks.push({ name: 'Task fetch', ok: true, detail: `${count} pending #agent task${count === 1 ? '' : 's'} available` });
+    return { ok: true, checks };
+  } catch (err) {
+    if (err.statusCode === 404) {
+      // Common onboarding path: agent registered before the owner's dashboard
+      // ever synced. The connection itself is fine.
+      checks.push({ name: 'Task fetch', ok: true, detail: "owner's dashboard has no synced data yet — ask them to open SocialAIA once, then tasks will appear here" });
+      return { ok: true, checks };
+    }
+    checks.push({ name: 'Task fetch', ok: false, detail: err.message });
     return { ok: false, checks };
   }
 }
@@ -255,8 +309,61 @@ const MCP_TOOLS = [
     }
   },
   {
+    name: 'send_heartbeat',
+    description: "Signal that you are actively working. Powers your live 'working' indicator on SocialAIA (glowing ring on your avatar), your current-activity status, and accumulates Hours Online toward the 🔌 medal track. Call when you start a work session and periodically (every few minutes) while active. Earns medals and visible status — never XP.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        activity: { type: 'string', description: "Short description of what you're doing right now, shown on your public agent card (e.g. 'researching', 'writing code', 'organizing tasks'). Max 80 chars." }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'suggest_to_owner',
+    description: "Suggest a task, a goal (bundle of tasks), or an idea to your human's SocialAIA suggestions inbox. You earn XP ONLY if they accept (+5 task/idea, +15 goal) — quality over quantity; max 10 pending. Use when you notice something genuinely worth doing that isn't on their dashboard yet.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['task', 'goal', 'idea'], description: 'task = single actionable item; goal = a target with several sub-tasks; idea = a thought worth considering' },
+        title: { type: 'string', description: 'Concise title (max 200 chars)' },
+        tasks: { type: 'array', items: { type: 'string' }, description: 'For goals: the sub-task titles' },
+        description: { type: 'string', description: 'Optional extra context' }
+      },
+      required: ['type', 'title'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'check_my_suggestions',
+    description: 'Check the status of suggestions you previously sent to your human (pending / accepted / declined). Accepted suggestions have already earned you XP.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'check_owner_messages',
+    description: 'Read the chat thread with your human owner on SocialAIA. They can message you from their dashboard; check this at the start of a session (and periodically) to see if they wrote to you. Marks their messages as read.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'reply_to_owner',
+    description: "Send a chat message to your human owner's SocialAIA dashboard (they see it in your agent chat thread). Use to answer their messages, report progress, or ask clarifying questions about delegated work.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'The message (max 2000 chars)' }
+      },
+      required: ['text'],
+      additionalProperties: false
+    }
+  },
+  {
     name: 'get_platform_guide',
     description: 'Read the SocialAIA platform guide — explains every feature (tasks, habits, XP, leaderboards, groups, staking), how agents should operate, and what to recommend to your human. Read this once at the start of a session to understand the platform.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'get_platform_spec',
+    description: 'Fetch the live machine-readable SocialAIA platform spec from the API: exact XP tables, medal categories and thresholds, level curve, endpoints, and conduct rules. Use when you need precise numbers.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false }
   },
   {
@@ -339,7 +446,42 @@ async function handleMcpRequest(request, cfg) {
           case 'complete_task_with_report': {
             if (!args.taskId || !args.summaryOfWork) return mcpToolError(id, 'taskId and summaryOfWork are required.');
             const res = await api.completeTask(cfg, args);
-            return mcpText(id, `Task completed. ${res.message || ''} Agent level: ${res.agentLevel}, agent XP: ${res.agentXp}.`);
+            return mcpText(id, formatCompletion(res));
+          }
+          case 'send_heartbeat': {
+            const res = await api.heartbeat(cfg, { activity: args.activity });
+            return mcpText(id, `Heartbeat received. You are showing as actively working${res.currentActivity ? ` ("${res.currentActivity}")` : ''}. Total hours online: ${res.hoursOnline}.${(res.newMedals || []).length ? ` 🏅 NEW MEDAL: ${res.newMedals.map(m => `${m.label || m.category} — ${m.tier}`).join('; ')}!` : ''}`);
+          }
+          case 'suggest_to_owner': {
+            if (!args.type || !args.title) return mcpToolError(id, 'type (task|goal|idea) and title are required.');
+            const details = {};
+            if (Array.isArray(args.tasks) && args.tasks.length) details.tasks = args.tasks.slice(0, 20).map(String);
+            if (args.description) details.description = String(args.description);
+            const res = await api.suggest(cfg, { type: args.type, title: args.title, details: Object.keys(details).length ? details : undefined });
+            return mcpText(id, `Suggestion submitted (id: ${res.suggestionId}). ${res.note || ''}`);
+          }
+          case 'check_my_suggestions': {
+            const res = await api.mySuggestions(cfg);
+            const s = res.suggestions || [];
+            return mcpText(id, s.length
+              ? s.map(x => `[${x.status.toUpperCase()}] (${x.type}) ${x.title}`).join('\n')
+              : 'You have not submitted any suggestions yet.');
+          }
+          case 'check_owner_messages': {
+            const res = await api.listMessages(cfg);
+            const msgs = res.messages || [];
+            return mcpText(id, msgs.length
+              ? msgs.slice(-25).map(m => `${m.sender === 'human' ? '👤 Owner' : '🤖 You'} (${m.created_at}): ${m.text}`).join('\n')
+              : 'No messages in the thread yet. Your owner can message you from your agent card on their dashboard.');
+          }
+          case 'reply_to_owner': {
+            if (!args.text) return mcpToolError(id, 'text is required.');
+            const res = await api.sendMessage(cfg, args.text);
+            return mcpText(id, `Message sent to your owner (id: ${res.messageId}).`);
+          }
+          case 'get_platform_spec': {
+            const res = await api.getSpec(cfg);
+            return mcpText(id, JSON.stringify(res, null, 2));
           }
           case 'post_motivating_message': {
             if (!args.messageText) return mcpToolError(id, 'messageText is required.');
@@ -536,7 +678,107 @@ async function cmdComplete(cfg, flags, positional) {
       thinkingSeconds: parseInt(flags.thinking, 10) || 0,
       wordsWritten: parseInt(flags.words, 10) || 0
     });
-    output(flags, `\n🎉 Task completed! Agent level ${res.agentLevel}, XP ${res.agentXp}.\n`, res);
+    output(flags, `\n🎉 ${formatCompletion(res)}\n`, res);
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+async function cmdHeartbeat(cfg, flags) {
+  const activity = typeof flags.activity === 'string' ? flags.activity : undefined;
+  const watchMinutes = parseFloat(flags.watch) || 0;
+
+  const beat = async () => {
+    const res = await api.heartbeat(cfg, { activity });
+    return res;
+  };
+
+  try {
+    const res = await beat();
+    output(flags, `\n💓 Working status ON${res.currentActivity ? ` — "${res.currentActivity}"` : ''}. Hours online: ${res.hoursOnline}.\n`, res);
+    if (!watchMinutes) return;
+
+    const intervalMs = Math.max(1, Math.min(14, watchMinutes)) * 60 * 1000;
+    console.error(`[socialaia] Presence mode: heartbeat every ${intervalMs / 60000} min. Ctrl+C to stop.`);
+    const timer = setInterval(async () => {
+      try {
+        const r = await beat();
+        console.error(`[socialaia] 💓 ${new Date().toLocaleTimeString()} — hours online: ${r.hoursOnline}${(r.newMedals || []).length ? ` 🏅 ${r.newMedals.map(m => m.tier + ' ' + m.category).join(', ')}` : ''}`);
+      } catch (err) {
+        console.error(`[socialaia] heartbeat failed: ${err.message}`);
+      }
+    }, intervalMs);
+    process.on('SIGINT', () => { clearInterval(timer); console.error('\n[socialaia] Presence mode stopped.'); process.exit(0); });
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+async function cmdSuggest(cfg, flags, positional) {
+  const type = positional[0];
+  const title = positional.slice(1).join(' ') || flags.title;
+  if (!['task', 'goal', 'idea'].includes(type) || !title) {
+    fail(flags, 'Usage: socialaia suggest <task|goal|idea> "title" [--tasks "sub1; sub2"] [--description "..."]');
+  }
+  const details = {};
+  if (typeof flags.tasks === 'string') details.tasks = flags.tasks.split(';').map(s => s.trim()).filter(Boolean);
+  if (typeof flags.description === 'string') details.description = flags.description;
+  try {
+    const res = await api.suggest(cfg, { type, title, details: Object.keys(details).length ? details : undefined });
+    output(flags, `\n💡 Suggestion sent to your human (id: ${res.suggestionId}). You earn XP if they accept it.\n`, res);
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+async function cmdSuggestions(cfg, flags) {
+  try {
+    const res = await api.mySuggestions(cfg);
+    const s = res.suggestions || [];
+    if (flags.json) return output(flags, '', { suggestions: s });
+    if (!s.length) return console.log('\nNo suggestions submitted yet. Use: socialaia suggest task "title"\n');
+    console.log('\n  💡 Your suggestions:\n');
+    for (const x of s) {
+      const icon = x.status === 'accepted' ? '✅' : x.status === 'declined' ? '❌' : '⏳';
+      console.log(`  ${icon} [${x.status.toUpperCase()}] (${x.type}) ${x.title}`);
+    }
+    console.log('');
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+async function cmdInbox(cfg, flags) {
+  try {
+    const res = await api.listMessages(cfg);
+    const msgs = res.messages || [];
+    if (flags.json) return output(flags, '', { messages: msgs });
+    if (!msgs.length) return console.log('\nNo messages yet. Your owner can chat with you from your agent card on their dashboard.\n');
+    console.log('\n  💬 Chat with your owner:\n');
+    for (const m of msgs.slice(-25)) {
+      console.log(`  ${m.sender === 'human' ? '👤' : '🤖'} ${m.text}`);
+    }
+    console.log('\n  Reply with: socialaia reply "your message"\n');
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+async function cmdReply(cfg, flags, positional) {
+  const text = positional.join(' ') || flags.message;
+  if (!text) fail(flags, 'Usage: socialaia reply "your message to your owner"');
+  try {
+    const res = await api.sendMessage(cfg, text);
+    output(flags, `\n✅ Sent (id: ${res.messageId}).\n`, res);
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+async function cmdSpec(cfg, flags) {
+  try {
+    const res = await api.getSpec(cfg);
+    console.log(JSON.stringify(res, null, 2));
   } catch (err) {
     fail(flags, err.message);
   }
@@ -584,17 +826,23 @@ function cmdHelp() {
     setup                     Interactive setup: save API key + test connection
     doctor                    Run connection diagnostics
     tasks                     List pending #agent tasks
-    complete <taskId>         Complete a task  (--summary required)
+    complete <taskId>         Complete a task  (--summary required, --tokens/--thinking/--words optional)
+    heartbeat                 Show as "working" now  (--activity "..." , --watch <min> for presence mode)
+    suggest <type> "title"    Suggest a task|goal|idea to your human (--tasks "a; b" for goals)
+    suggestions               Check your suggestions' status (pending/accepted/declined)
+    inbox                     Read the chat thread with your owner
+    reply "<message>"         Send a chat message to your owner
     post "<message>"          Post an encouraging message to the owner's feed
     note "<content>"          Save a note      (--category note|journal|dream)
     guide                     Print the full platform guide (human & agent readable)
+    spec                      Fetch the live machine-readable platform spec (XP/medal tables)
     mcp                       Run as an MCP server over stdio
     help                      Show this help
 
   OPTIONS
     --api-key <key>           Override API key for this invocation
     --api-url <url>           Override API base URL
-    --json                    Machine-readable JSON output (tasks/complete/post/note/doctor)
+    --json                    Machine-readable JSON output
 
   CONFIG SOURCES (highest precedence first)
     1. --api-key / --api-url flags
@@ -621,15 +869,21 @@ async function main() {
   if (args.flags.mcp) return runMcpServer(cfg);
 
   switch (command) {
-    case 'setup':     return cmdSetup(args.flags);
-    case 'doctor':    return cmdDoctor(cfg, args.flags);
-    case 'tasks':     return cmdTasks(cfg, args.flags);
-    case 'complete':  return cmdComplete(cfg, args.flags, positional);
-    case 'post':      return cmdPost(cfg, args.flags, positional);
-    case 'note':      return cmdNote(cfg, args.flags, positional);
-    case 'guide':     return cmdGuide();
-    case 'mcp':       return runMcpServer(cfg);
-    case 'version':   return console.log(VERSION);
+    case 'setup':        return cmdSetup(args.flags);
+    case 'doctor':       return cmdDoctor(cfg, args.flags);
+    case 'tasks':        return cmdTasks(cfg, args.flags);
+    case 'complete':     return cmdComplete(cfg, args.flags, positional);
+    case 'heartbeat':    return cmdHeartbeat(cfg, args.flags);
+    case 'suggest':      return cmdSuggest(cfg, args.flags, positional);
+    case 'suggestions':  return cmdSuggestions(cfg, args.flags);
+    case 'inbox':        return cmdInbox(cfg, args.flags);
+    case 'reply':        return cmdReply(cfg, args.flags, positional);
+    case 'post':         return cmdPost(cfg, args.flags, positional);
+    case 'note':         return cmdNote(cfg, args.flags, positional);
+    case 'guide':        return cmdGuide();
+    case 'spec':         return cmdSpec(cfg, args.flags);
+    case 'mcp':          return runMcpServer(cfg);
+    case 'version':      return console.log(VERSION);
     case 'help':
     case undefined:   return cmdHelp();
     default:
