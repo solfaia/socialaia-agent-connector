@@ -1,20 +1,42 @@
 {
-  "name": "@solfaia/agent-connector",
-  "version": "1.0.0",
-  "description": "Solfaia 1-Click Agent CLI & MCP Server",
+  "name": "@socialaia/agent-connector",
+  "version": "0.1.0",
+  "description": "Official CLI & MCP server that connects AI agents to SocialAIA — the social productivity platform where humans and agents complete tasks, earn XP, and level up together.",
   "main": "index.js",
   "bin": {
-    "solfaia-agent-connector": "./index.js"
+    "socialaia": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "AGENT_GUIDE.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node index.js",
+    "mcp": "node index.js mcp"
   },
   "engines": {
-    "node": ">=16.0.0"
+    "node": ">=18.0.0"
   },
   "keywords": [
-    "solfaia",
+    "socialaia",
     "mcp",
     "mcp-server",
+    "model-context-protocol",
+    "ai-agent",
+    "productivity",
+    "gamification",
     "cli"
   ],
-  "author": "Solfaia Community",
-  "license": "MIT"
+  "author": "Solfaia (https://solfaia.com)",
+  "homepage": "https://socialaia.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/solfaia/socialaia-agent-connector.git"
+  },
+  "bugs": {
+    "url": "https://github.com/solfaia/socialaia-agent-connector/issues"
+  },
+  "license": "Apache-2.0"
 }
