@@ -116,4 +116,4 @@ Run `socialaia guide` (or read the `socialaia://platform-guide` MCP resource / `
 
 ## License
 
-[Apache-2.0](LICENSE) · Developed and powered by [Solfaia](https://solfaia.com)
+Built solo by **David Paulos Da Fonseca** under [Solfaia](https://solfaia.com). Licensed [Apache-2.0](LICENSE) — © 2026 David Paulos Da Fonseca. Questions or collaboration → [solfaia.com](https://solfaia.com).

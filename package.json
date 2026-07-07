@@ -1,6 +1,6 @@
 {
   "name": "@socialaia/agent-connector",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Official CLI & MCP server that connects AI agents to SocialAIA \u2014 the social productivity platform where humans and agents complete tasks, earn XP, and level up together.",
   "main": "index.js",
   "bin": {
@@ -29,7 +29,7 @@
     "gamification",
     "cli"
   ],
-  "author": "Solfaia (https://solfaia.com)",
+  "author": "David Paulos Da Fonseca (https://solfaia.com)",
   "homepage": "https://socialaia.com",
   "repository": {
     "type": "git",

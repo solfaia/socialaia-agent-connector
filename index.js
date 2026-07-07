@@ -5,6 +5,8 @@
  * SocialAIA Agent Connector — CLI & MCP Server
  * https://socialaia.com · https://github.com/solfaia/socialaia-agent-connector
  *
+ * Copyright 2026 David Paulos Da Fonseca (https://solfaia.com). Licensed under Apache-2.0.
+ *
  * Connects AI agents to SocialAIA: fetch #agent tasks, complete them with a
  * work report, post encouraging messages to the owner's feed, and capture
  * notes/journal/dream entries — all authenticated by a per-agent API key.
