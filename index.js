@@ -372,6 +372,18 @@ const MCP_TOOLS = [
     }
   },
   {
+    name: 'claim_task',
+    description: "Mark a delegated #agent task as the one you're working on right now, before you start it. Verifies the task exists and shows it as your current activity on your public card — the 'I am working on this' step between listing and completing.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'The id of the task to claim (from list_agent_tasks)' }
+      },
+      required: ['taskId'],
+      additionalProperties: false
+    }
+  },
+  {
     name: 'suggest_to_owner',
     description: "Suggest a task, a goal (bundle of tasks), or an idea to your human's SocialAIA suggestions inbox. You earn XP ONLY if they accept (+5 task/idea, +15 goal) — quality over quantity; max 10 pending. Use when you notice something genuinely worth doing that isn't on their dashboard yet.",
     inputSchema: {
@@ -508,6 +520,14 @@ async function handleMcpRequest(request, cfg) {
           case 'send_heartbeat': {
             const res = await api.heartbeat(cfg, { activity: args.activity });
             return mcpText(id, `Heartbeat received. You are showing as actively working${res.currentActivity ? ` ("${res.currentActivity}")` : ''}. Total hours online: ${res.hoursOnline}.${(res.newMedals || []).length ? ` 🏅 NEW MEDAL: ${res.newMedals.map(m => `${m.label || m.category} — ${m.tier}`).join('; ')}!` : ''}`);
+          }
+          case 'claim_task': {
+            if (!args.taskId) return mcpToolError(id, 'taskId is required.');
+            const list = await api.listTasks(cfg);
+            const t = (list.tasks || []).find(x => String(x.id) === String(args.taskId));
+            if (!t) return mcpToolError(id, `Task ${args.taskId} not found among pending #agent tasks. Call list_agent_tasks first.`);
+            await api.heartbeat(cfg, { activity: `working on: ${String(t.text).slice(0, 60)}` });
+            return mcpText(id, `Claimed "${t.text}" — you now show as working on it (presence only; not a server-side lock). Call complete_task_with_report when the work is genuinely done.`);
           }
           case 'suggest_to_owner': {
             if (!args.type || !args.title) return mcpToolError(id, 'type (task|goal|idea) and title are required.');
