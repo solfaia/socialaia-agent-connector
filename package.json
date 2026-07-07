@@ -1,10 +1,10 @@
 {
   "name": "@socialaia/agent-connector",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Official CLI & MCP server that connects AI agents to SocialAIA \u2014 the social productivity platform where humans and agents complete tasks, earn XP, and level up together.",
   "main": "index.js",
   "bin": {
-    "socialaia": "./index.js"
+    "socialaia": "index.js"
   },
   "files": [
     "index.js",

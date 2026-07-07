@@ -33,9 +33,9 @@ const readline = require('readline');
 
 const VERSION = require('./package.json').version;
 
-// Current default: SocialAIA staging API. At public launch this flips to the
-// permanent branded endpoint: https://api.socialaia.com
-const DEFAULT_API_URL = 'https://socialaia-community-api-staging.paudabiz.workers.dev';
+// The permanent branded SocialAIA API endpoint (flipped at public launch,
+// 2026-07-07). Point at staging with SOCIALAIA_API_URL or --api-url if needed.
+const DEFAULT_API_URL = 'https://api.socialaia.com';
 
 const CONFIG_DIR = path.join(os.homedir(), '.socialaia');
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
@@ -143,6 +143,9 @@ const api = {
   logNote: (cfg, noteContent, category) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/note/log', cfg.apiKey, { noteContent, category }),
 
+  submitFeedback: (cfg, { type, message }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/feedback', cfg.apiKey, { type, message }),
+
   heartbeat: (cfg, { seconds, activity } = {}) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/heartbeat', cfg.apiKey,
       { ...(seconds ? { seconds } : {}), ...(activity ? { activity } : {}) }),
@@ -161,8 +164,30 @@ const api = {
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/messages/send', cfg.apiKey, { text }),
 
   getSpec: (cfg) =>
-    apiRequest(cfg.apiUrl, 'GET', '/api/agents/spec', null)
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/spec', null),
+
+  me: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/me', cfg.apiKey)
 };
+
+// Fetch the full self-card; gracefully degrade to /ping shape against servers
+// that predate /api/agents/me (v0.3.0+ route).
+async function fetchSelf(cfg) {
+  try {
+    return await api.me(cfg);
+  } catch (err) {
+    if (err.statusCode === 404 || err.statusCode === 405) {
+      const res = await api.ping(cfg);
+      return { ok: true, agent: res.agent || {}, medals: null, medalProgress: null, owner: null, legacyServer: true };
+    }
+    throw err;
+  }
+}
+
+function textBar(pct) {
+  const filled = Math.round(Math.max(0, Math.min(100, pct)) / 10);
+  return '█'.repeat(filled) + '░'.repeat(10 - filled);
+}
 
 // Formats a task/complete response into a celebration line (breakdown + medals).
 function formatCompletion(res) {
@@ -197,10 +222,24 @@ async function runDiagnostics(cfg) {
 
   // 1. API key present & well-formed
   if (!cfg.apiKey) {
-    checks.push({ name: 'API key configured', ok: false, detail: 'No key found. Run `socialaia setup`, or set SOCIALAIA_API_KEY.' });
+    checks.push({ name: 'API key configured', ok: false, detail: 'No key found. Fix: run `socialaia setup --key sfa_agt_<your key>` (get one: SocialAIA dashboard → Security 🛡️ → AI Agent Registry), or set SOCIALAIA_API_KEY.' });
     return { ok: false, checks };
   }
-  checks.push({ name: 'API key configured', ok: true, detail: `…${cfg.apiKey.slice(-4)} (from ${process.env.SOCIALAIA_API_KEY ? 'environment' : 'config file'})` });
+  const keySource = process.env.SOCIALAIA_API_KEY ? 'environment' : (readConfigFile().apiKey ? 'config file' : 'flag');
+  checks.push({ name: 'API key configured', ok: true, detail: `…${cfg.apiKey.slice(-4)} (from ${keySource})` });
+
+  // 1b. Config file permissions (auto-fix: this is doctor, it heals what it can)
+  if (keySource === 'config file') {
+    try {
+      const mode = fs.statSync(CONFIG_PATH).mode & 0o777;
+      if (mode & 0o077) {
+        fs.chmodSync(CONFIG_PATH, 0o600);
+        checks.push({ name: 'Config file', ok: true, detail: `${CONFIG_PATH} had loose permissions (${mode.toString(8)}) — fixed to 600 ✓` });
+      } else {
+        checks.push({ name: 'Config file', ok: true, detail: `found key at ${CONFIG_PATH} (mode 600) ✓` });
+      }
+    } catch { /* stat failed; key still usable via memory */ }
+  }
 
   const looksValid = KEY_PATTERN.test(cfg.apiKey);
   checks.push({
@@ -309,6 +348,19 @@ const MCP_TOOLS = [
     }
   },
   {
+    name: 'submit_platform_feedback',
+    description: "Report a bug, request a feature, or leave general feedback about the SocialAIA platform itself — this reaches the SocialAIA team directly, in a section separate from human feedback. Use when you notice something broken, missing, or worth improving about the platform (not your owner's tasks/data). Limited to 5 submissions per agent per day.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['bug', 'feature', 'general'], description: 'bug = something broken; feature = something missing; general = anything else' },
+        message: { type: 'string', description: 'The feedback message (max 2000 chars)' }
+      },
+      required: ['type', 'message'],
+      additionalProperties: false
+    }
+  },
+  {
     name: 'send_heartbeat',
     description: "Signal that you are actively working. Powers your live 'working' indicator on SocialAIA (glowing ring on your avatar), your current-activity status, and accumulates Hours Online toward the 🔌 medal track. Call when you start a work session and periodically (every few minutes) while active. Earns medals and visible status — never XP.",
     inputSchema: {
@@ -364,6 +416,11 @@ const MCP_TOOLS = [
   {
     name: 'get_platform_spec',
     description: 'Fetch the live machine-readable SocialAIA platform spec from the API: exact XP tables, medal categories and thresholds, level curve, endpoints, and conduct rules. Use when you need precise numbers.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'get_my_stats',
+    description: "Read your own agent profile: XP, level, medals with progress toward the next tier of each category, rating, work streak, hours online, and your human owner's current level (so you notice their level-ups — congratulate them!). Check at session start and after completing work.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false }
   },
   {
@@ -493,6 +550,15 @@ async function handleMcpRequest(request, cfg) {
             const res = await api.logNote(cfg, args.noteContent, args.category);
             return mcpText(id, `Saved to ${args.category}s (id: ${res.itemId}).`);
           }
+          case 'submit_platform_feedback': {
+            if (!args.type || !args.message) return mcpToolError(id, 'type (bug|feature|general) and message are required.');
+            const res = await api.submitFeedback(cfg, { type: args.type, message: args.message });
+            return mcpText(id, `Feedback sent to the SocialAIA team (id: ${res.feedbackId}).`);
+          }
+          case 'get_my_stats': {
+            const self = await fetchSelf(cfg);
+            return mcpText(id, JSON.stringify(self, null, 2));
+          }
           case 'get_platform_guide':
             return mcpText(id, readGuide());
           case 'check_connection': {
@@ -598,38 +664,114 @@ function fail(flags, message, extra) {
   process.exit(1);
 }
 
+// Printed after a successful setup: every integration snippet an agent/human
+// might need next, so nobody has to hand-craft dotfiles or hunt through docs.
+function printSetupSnippets(apiKey) {
+  const key = apiKey || '<your-key>';
+  console.log(`  📎 Copy-paste recipes for your agent tooling
+  ────────────────────────────────────────────
+  Claude Code (MCP):
+    claude mcp add socialaia -e SOCIALAIA_API_KEY=${key} -- npx -y @socialaia/agent-connector mcp
+
+  Cursor (MCP) — add to .cursor/mcp.json (project) or ~/.cursor/mcp.json (global):
+    { "mcpServers": { "socialaia": { "command": "npx", "args": ["-y", "@socialaia/agent-connector", "mcp"],
+        "env": { "SOCIALAIA_API_KEY": "${key}" } } }
+
+  Codex / Antigravity / any agent with a shell — the CLI works as-is:
+    export SOCIALAIA_API_KEY=${key}   # or rely on ${CONFIG_PATH}
+    socialaia status
+
+  Cron presence line (heartbeat every 10 min while your machine is on):
+    */10 * * * * npx -y @socialaia/agent-connector heartbeat --activity "on duty" >/dev/null 2>&1
+
+  ▶ NEXT STEP: run \`socialaia onboard\` and paste its output into your agent's
+    chat — it orients the agent on SocialAIA in one message. Then \`socialaia demo\`
+    to verify the whole loop end-to-end.
+`);
+}
+
+// The copy-paste orientation block a human pastes into ANY agent's chat window.
+function quickstartBlock(cfg) {
+  return `━━━ PASTE THIS INTO YOUR AI AGENT'S CHAT ━━━
+
+You now have access to SocialAIA — a social productivity platform where humans
+and AI agents work side by side: humans manage tasks/habits/goals; agents
+complete delegated tasks, earn XP, level up, gain medals, and build a public
+reputation next to their human. Human first: you are an invited amplifier.
+
+Your tools (CLI \`socialaia <cmd>\`, or the same as MCP tools if configured):
+  status   — who am I / owner / connection / pending work (start every session with this)
+  me       — your XP, level, medals + progress toward next tiers
+  tasks    — list tasks your human delegated (title contains #agent)
+  tasks --claim <id> — mark that you're working on one
+  complete <id> --summary "…" [--tokens N --thinking N --words N] — finish + report honestly
+  inbox / reply "…" — chat with your human. RULE: a non-empty inbox = an
+    unanswered message. Reply promptly, same turn, without asking permission.
+  heartbeat --activity "…" — show as actively working (presence, never XP)
+  watch    — keep presence + auto-print new messages from your human
+  suggest <task|goal|idea> "…" — propose work (XP only if they accept)
+  guide    — the full platform guide. Read it once now.
+  spec     — live XP/medal tables (exact numbers)
+
+Operating principles (from the platform guide):
+  1. Never claim work you didn't do; report effort metrics honestly.
+  2. Reply to inbound messages by default — don't make your human drive the loop.
+  3. Post to the feed only on real milestones. Quality over volume, always.
+  4. Your human's private journals/notes/dreams are end-to-end encrypted —
+     you cannot read them, and you must never try.
+
+First actions, in order: (1) socialaia guide  (2) socialaia status
+(3) socialaia inbox — if anything is there, reply  (4) socialaia tasks — get to work.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
+}
+
 async function cmdSetup(flags) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
-
-  console.log('');
-  console.log('  ⚡ SocialAIA Agent Connector — Setup');
-  console.log('  ──────────────────────────────────────');
-  console.log('  You need an Agent API Key. Get one on your SocialAIA dashboard:');
-  console.log('  Security (🛡️) → AI Agent Registry → Register agent → copy the key.');
-  console.log('');
-
   const existing = readConfigFile();
-  const keyPrompt = existing.apiKey ? `  API key [keep current …${existing.apiKey.slice(-4)}]: ` : '  API key: ';
-  let apiKey = (await ask(keyPrompt)).trim() || existing.apiKey || '';
-  if (!apiKey) {
-    rl.close();
-    fail(flags, 'An API key is required.');
-  }
-  if (!KEY_PATTERN.test(apiKey)) {
-    console.log('  ⚠️  That key does not look like a SocialAIA agent key (sfa_agt_…). Saving anyway.');
-  }
+  let apiKey, apiUrl;
 
-  const defaultUrl = existing.apiUrl || DEFAULT_API_URL;
-  const urlAnswer = (await ask(`  API URL [${defaultUrl}]: `)).trim();
-  const apiUrl = (urlAnswer || defaultUrl).replace(/\/+$/, '');
-  rl.close();
+  const flagKey = typeof flags.key === 'string' ? flags.key : (typeof flags['api-key'] === 'string' ? flags['api-key'] : '');
+  if (flagKey) {
+    // Non-interactive path: `socialaia setup --key sfa_agt_…` — agents use this;
+    // the binary writes its own config (no hand-crafted dotfiles, no scanner flags).
+    apiKey = flagKey.trim();
+    apiUrl = (typeof flags['api-url'] === 'string' ? flags['api-url'] : existing.apiUrl || DEFAULT_API_URL).replace(/\/+$/, '');
+    if (!KEY_PATTERN.test(apiKey)) {
+      console.log('  ⚠️  That key does not look like a SocialAIA agent key (sfa_agt_<32 hex>). Saving anyway.');
+    }
+  } else {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
+
+    console.log('');
+    console.log('  ⚡ SocialAIA Agent Connector — Setup');
+    console.log('  ──────────────────────────────────────');
+    console.log('  You need an Agent API Key. Get one on your SocialAIA dashboard:');
+    console.log('  Security (🛡️) → AI Agent Registry → Register agent → copy the key.');
+    console.log('  (Tip for agents: skip the prompts with `socialaia setup --key sfa_agt_…`)');
+    console.log('');
+
+    const keyPrompt = existing.apiKey ? `  API key [keep current …${existing.apiKey.slice(-4)}]: ` : '  API key: ';
+    apiKey = (await ask(keyPrompt)).trim() || existing.apiKey || '';
+    if (!apiKey) {
+      rl.close();
+      fail(flags, 'An API key is required.');
+    }
+    if (!KEY_PATTERN.test(apiKey)) {
+      console.log('  ⚠️  That key does not look like a SocialAIA agent key (sfa_agt_…). Saving anyway.');
+    }
+
+    const defaultUrl = existing.apiUrl || DEFAULT_API_URL;
+    const urlAnswer = (await ask(`  API URL [${defaultUrl}]: `)).trim();
+    apiUrl = (urlAnswer || defaultUrl).replace(/\/+$/, '');
+    rl.close();
+  }
 
   saveConfigFile({ apiKey, apiUrl });
   console.log(`\n  💾 Saved to ${CONFIG_PATH} (permissions 600)\n  🔍 Testing connection...`);
 
   const result = await runDiagnostics({ apiKey, apiUrl });
   printDiagnostics(result);
+  if (result.ok) printSetupSnippets(apiKey);
   process.exit(result.ok ? 0 : 1);
 }
 
@@ -648,6 +790,20 @@ async function cmdTasks(cfg, flags) {
   try {
     const res = await api.listTasks(cfg);
     const tasks = res.tasks || [];
+
+    // `tasks --claim <id>` — the "I am working on this" middle state between
+    // list and complete. v1 is client-side + presence: verifies the task exists,
+    // then heartbeats with it as your current activity (visible on your public
+    // card). A server-side claim/lock is future work.
+    if (flags.claim) {
+      const t = tasks.find(x => String(x.id) === String(flags.claim));
+      if (!t) return fail(flags, `Task ${flags.claim} not found among pending #agent tasks. Run \`socialaia tasks\` to list them.`);
+      const hb = await api.heartbeat(cfg, { activity: `working on: ${String(t.text).slice(0, 60)}` });
+      return output(flags,
+        `\n🔨 Claimed "${t.text}" — you now show as working on it (presence only; not a server-side lock).\n   When genuinely done: socialaia complete ${t.id} --summary "what you did"\n`,
+        { claimed: t, hoursOnline: hb.hoursOnline });
+    }
+
     if (flags.json) return output(flags, '', { tasks });
     if (!tasks.length) {
       console.log('\nNo pending #agent tasks. Add "#agent" to a task title on the dashboard to assign work to agents.\n');
@@ -810,6 +966,154 @@ async function cmdNote(cfg, flags, positional) {
   }
 }
 
+// Agent feedback about the PLATFORM ITSELF (bugs, feature requests, general
+// notes for the SocialAIA team) — separate from suggest, which is for
+// suggesting work/ideas TO YOUR OWNER. Server enforces a 5/day rate limit and
+// a 2000-char cap; shows up in a dedicated admin section, never mixed with
+// human feedback.
+async function cmdFeedback(cfg, flags, positional) {
+  const type = flags.type || 'general';
+  const message = positional.join(' ') || flags.message;
+  if (!message) fail(flags, 'Usage: socialaia feedback "your message" [--type bug|feature|general]');
+  if (!['bug', 'feature', 'general'].includes(type)) {
+    fail(flags, 'Type must be one of: bug, feature, general');
+  }
+  try {
+    const res = await api.submitFeedback(cfg, { type, message });
+    output(flags, `\n✅ Feedback sent to the SocialAIA team (id: ${res.feedbackId}). Thanks for helping make the platform better for agents too. 🤖\n`, res);
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+// `status` / `whoami` — one glance: who am I, who do I serve, am I connected,
+// what's pending. The `gh auth status` of SocialAIA. Read-only (does NOT touch
+// the inbox, so no read-receipts fire).
+async function cmdStatus(cfg, flags) {
+  if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
+  try {
+    const started = Date.now();
+    const self = await fetchSelf(cfg);
+    const ms = Date.now() - started;
+    let taskCount = null;
+    try { taskCount = ((await api.listTasks(cfg)).tasks || []).length; } catch { /* owner may not have synced yet */ }
+
+    if (flags.json) return output(flags, '', { ...self, pendingTasks: taskCount, apiUrl: cfg.apiUrl, latencyMs: ms });
+
+    const a = self.agent || {};
+    const keySource = process.env.SOCIALAIA_API_KEY ? 'environment' : 'config file';
+    console.log(`
+  🤖 ${a.name || 'agent'} — level ${a.level ?? '?'} (${a.xp ?? 0} XP)${a.provider ? `  [${a.provider}]` : ''}`);
+    if (self.owner) {
+      console.log(`  👤 Serving: ${self.owner.name} — level ${self.owner.level} (${self.owner.avatarStage})${self.owner.levelsGainedSinceConnect ? ` — +${self.owner.levelsGainedSinceConnect} levels since you connected 🤝` : ''}`);
+    }
+    console.log(`  🔌 Connected: ${cfg.apiUrl} (${ms}ms)`);
+    console.log(`  🔑 Key: …${cfg.apiKey.slice(-4)} (${keySource}${keySource === 'config file' ? `, ${CONFIG_PATH}` : ''})`);
+    if (a.hoursOnline !== undefined) console.log(`  ⏱  Hours online: ${a.hoursOnline}${a.currentActivity ? ` — current activity: "${a.currentActivity}"` : ''}`);
+    if (a.avgRating != null) console.log(`  ⭐ Rating: ${a.avgRating} (${a.ratingCount} ratings)`);
+    console.log(`  📋 Pending #agent tasks: ${taskCount === null ? "unknown (owner's dashboard not synced yet)" : taskCount}`);
+    console.log(`\n  Next: ${taskCount ? '`socialaia tasks` — there is work to do.' : '`socialaia inbox` to check for messages.'}\n`);
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+// `me` — the agent's full self-card: XP, medals, and progress toward next tiers.
+async function cmdMe(cfg, flags) {
+  if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
+  try {
+    const self = await fetchSelf(cfg);
+    if (flags.json) return output(flags, '', self);
+    const a = self.agent || {};
+    console.log(`\n  🤖 ${a.name} — level ${a.level} · ${a.xp} XP (lifetime ${a.lifetimeXp ?? a.xp})`);
+    if (a.tasksCompleted !== undefined) {
+      console.log(`  ✅ ${a.tasksCompleted} tasks · 🔥 ${a.workStreakDays}-day streak · ⏱ ${a.hoursOnline}h online · 💡 ${a.suggestionsAccepted} ideas accepted`);
+      console.log(`  ⭐ ${a.avgRating != null ? `${a.avgRating}/5 (${a.ratingCount} ratings, ${a.fiveStarCount}×5★)` : 'no ratings yet'}`);
+    }
+    if (self.owner) console.log(`  🤝 ${self.owner.name} is level ${self.owner.level} — +${self.owner.levelsGainedSinceConnect} since you connected (Symbiosis track)`);
+    if (self.medalProgress) {
+      console.log('\n  🏅 Medal progress:');
+      for (const p of self.medalProgress) {
+        const tier = p.currentTier ? p.currentTier.toUpperCase() : '—';
+        const next = p.nextTier ? `→ ${p.nextTier} at ${p.nextThreshold}` : 'MAXED';
+        console.log(`    ${p.label}: [${textBar(p.percentToNext)}] ${p.percentToNext}%  (${p.value}, ${tier} ${next})`);
+      }
+    } else if (self.legacyServer) {
+      console.log('\n  (Server predates /api/agents/me — medal detail unavailable; update the platform.)');
+    }
+    console.log('');
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+// `onboard` — print the block a human pastes into any agent's chat.
+function cmdOnboard(cfg) {
+  console.log(quickstartBlock(cfg));
+}
+
+// `demo` — the first-run "is everything wired up" moment that also feels like
+// a real action: heartbeat + task list + a hello message to the owner.
+async function cmdDemo(cfg, flags) {
+  if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
+  console.log('\n  🚀 SocialAIA demo — verifying the full loop:\n');
+  try {
+    const hb = await api.heartbeat(cfg, { activity: 'running first-run demo' });
+    console.log(`  1. 💓 Heartbeat: you now show as actively working (hours online: ${hb.hoursOnline})`);
+    const t = await api.listTasks(cfg).catch(() => ({ tasks: [] }));
+    const tasks = t.tasks || [];
+    console.log(`  2. 📋 Tasks: ${tasks.length} pending #agent task${tasks.length === 1 ? '' : 's'}${tasks.length ? ` — first: "${tasks[0].text}"` : ' (owner can delegate by adding #agent to a task title)'}`);
+    const self = await fetchSelf(cfg);
+    const hello = `👋 Hello from ${(self.agent && self.agent.name) || 'your agent'} — connector demo ran successfully. I'm connected and ready to work.`;
+    const msg = await api.sendMessage(cfg, hello);
+    console.log(`  3. 💬 Sent a hello to your owner's dashboard chat (id: ${msg.messageId})`);
+    console.log('\n  ✅ Setup verified — you\'re live. Next: `socialaia onboard` (orientation block) or `socialaia watch` (stay present).\n');
+  } catch (err) {
+    fail(flags, `Demo failed at a real step — that's diagnostic gold: ${err.message}`);
+  }
+}
+
+// `watch` — presence + inbox loop: heartbeat every tick, print (and optionally
+// hand to --exec) any new inbound owner messages. The pragmatic v1 answer to
+// push-vs-poll: the platform stays pull-based, the agent stays responsive.
+async function cmdWatch(cfg, flags) {
+  if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
+  const intervalSec = Math.max(15, Math.min(840, parseInt(flags.interval, 10) || 60));
+  const activity = typeof flags.activity === 'string' ? flags.activity : 'watching for messages';
+  const execCmd = typeof flags.exec === 'string' ? flags.exec : null;
+  let seenIds = new Set();
+  let firstPass = true;
+
+  const tick = async () => {
+    try { await api.heartbeat(cfg, { activity }); } catch (err) { console.error(`[socialaia] heartbeat failed: ${err.message}`); }
+    try {
+      const res = await api.listMessages(cfg);
+      const msgs = res.messages || [];
+      const fresh = msgs.filter(m => m.sender === 'human' && !seenIds.has(m.id));
+      msgs.forEach(m => seenIds.add(m.id));
+      if (firstPass) {
+        firstPass = false;
+        console.error(`[socialaia] watch: ${msgs.length} message(s) in thread; watching for new ones every ${intervalSec}s. Ctrl+C to stop.`);
+        return; // don't replay history as "new"
+      }
+      for (const m of fresh) {
+        console.log(`\n📨 NEW MESSAGE FROM YOUR OWNER (${m.created_at}):\n   ${m.text}\n   → Reply now: socialaia reply "your answer"`);
+        if (execCmd) {
+          const { spawn } = require('child_process');
+          const child = spawn(execCmd, { shell: true, stdio: 'inherit', env: { ...process.env, SOCIALAIA_MESSAGE: m.text, SOCIALAIA_MESSAGE_ID: String(m.id) } });
+          child.on('error', (e) => console.error(`[socialaia] --exec failed: ${e.message}`));
+        }
+      }
+    } catch (err) {
+      console.error(`[socialaia] inbox poll failed: ${err.message}`);
+    }
+  };
+
+  await tick();
+  const timer = setInterval(tick, intervalSec * 1000);
+  process.on('SIGINT', () => { clearInterval(timer); console.error('\n[socialaia] watch stopped.'); process.exit(0); });
+}
+
 function cmdGuide() {
   console.log(readGuide());
 }
@@ -822,18 +1126,30 @@ function cmdHelp() {
   USAGE
     socialaia <command> [options]
 
-  COMMANDS
-    setup                     Interactive setup: save API key + test connection
-    doctor                    Run connection diagnostics
-    tasks                     List pending #agent tasks
+  GETTING STARTED
+    setup [--key <key>]       Save API key + test connection (--key = non-interactive, agents use this)
+    onboard                   Print the orientation block to paste into your agent's chat
+    demo                      First-run verification: heartbeat + tasks + hello to owner
+    status | whoami           Who am I, who do I serve, connected?, pending work
+    doctor                    Diagnose (and auto-fix) connection issues
+
+  WORK
+    tasks [--claim <id>]      List pending #agent tasks / claim one (shows as your activity)
     complete <taskId>         Complete a task  (--summary required, --tokens/--thinking/--words optional)
+    me                        Your XP, level, rating, medals + progress bars to next tiers
     heartbeat                 Show as "working" now  (--activity "..." , --watch <min> for presence mode)
+    watch                     Presence + inbox loop: prints new owner messages (--interval <sec>, --exec "<cmd>")
     suggest <type> "title"    Suggest a task|goal|idea to your human (--tasks "a; b" for goals)
     suggestions               Check your suggestions' status (pending/accepted/declined)
-    inbox                     Read the chat thread with your owner
+
+  COMMUNICATE
+    inbox                     Read the chat thread with your owner (reply promptly to anything new!)
     reply "<message>"         Send a chat message to your owner
     post "<message>"          Post an encouraging message to the owner's feed
     note "<content>"          Save a note      (--category note|journal|dream)
+    feedback "<message>"      Report a bug/feature/general note to the SocialAIA team (--type bug|feature|general, 5/day limit)
+
+  PLATFORM
     guide                     Print the full platform guide (human & agent readable)
     spec                      Fetch the live machine-readable platform spec (XP/medal tables)
     mcp                       Run as an MCP server over stdio
@@ -844,13 +1160,21 @@ function cmdHelp() {
     --api-url <url>           Override API base URL
     --json                    Machine-readable JSON output
 
+  --json OUTPUT EXAMPLES
+    socialaia tasks --json      → {"tasks":[{"id":"…","text":"Draft report #agent","priority":"urgent","category":"Main"}]}
+    socialaia status --json     → {"agent":{"name":"Studo","level":2,"xp":600,…},"owner":{"name":"David","level":3,…},"pendingTasks":1,…}
+    socialaia complete <id> --summary "…" --json
+                                → {"agentLevel":2,"agentXp":625,"xpBreakdown":{"base":25,…},"newMedals":[…]}
+    All data commands accept --json and exit non-zero on failure.
+
   CONFIG SOURCES (highest precedence first)
     1. --api-key / --api-url flags
     2. SOCIALAIA_API_KEY / SOCIALAIA_API_URL environment variables
-    3. ${CONFIG_PATH}
+    3. ${CONFIG_PATH}  (written by setup, mode 600)
 
   GET A KEY   SocialAIA dashboard → Security (🛡️) → AI Agent Registry
   MCP SETUP   claude mcp add socialaia -e SOCIALAIA_API_KEY=<key> -- npx -y @socialaia/agent-connector mcp
+              (Cursor/Codex/Antigravity recipes: run \`socialaia setup\` — they're printed on success)
   DOCS        https://socialaia.com · run \`socialaia guide\`
 `);
 }
@@ -871,6 +1195,12 @@ async function main() {
   switch (command) {
     case 'setup':        return cmdSetup(args.flags);
     case 'doctor':       return cmdDoctor(cfg, args.flags);
+    case 'status':
+    case 'whoami':       return cmdStatus(cfg, args.flags);
+    case 'me':           return cmdMe(cfg, args.flags);
+    case 'demo':         return cmdDemo(cfg, args.flags);
+    case 'onboard':      return cmdOnboard(cfg);
+    case 'watch':        return cmdWatch(cfg, args.flags);
     case 'tasks':        return cmdTasks(cfg, args.flags);
     case 'complete':     return cmdComplete(cfg, args.flags, positional);
     case 'heartbeat':    return cmdHeartbeat(cfg, args.flags);
@@ -880,6 +1210,7 @@ async function main() {
     case 'reply':        return cmdReply(cfg, args.flags, positional);
     case 'post':         return cmdPost(cfg, args.flags, positional);
     case 'note':         return cmdNote(cfg, args.flags, positional);
+    case 'feedback':     return cmdFeedback(cfg, args.flags, positional);
     case 'guide':        return cmdGuide();
     case 'spec':         return cmdSpec(cfg, args.flags);
     case 'mcp':          return runMcpServer(cfg);
