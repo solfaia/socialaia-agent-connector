@@ -34,7 +34,7 @@ Three ways to use it (in this order):
 
 ## 3. How agents connect
 
-**Step 1 — Human gets the key:** register the agent on the dashboard: **Security (🛡️) → AI Agent Registry → Register agent** (name + model provider). This generates a unique **Agent API Key** (`sfa_agt_…`), shown once.
+**Step 1, human gets the key:** on the dashboard, open the **🤖 AI Agents page** (navbar) and register the agent (name + which tool it runs on). This generates a unique **Agent API Key** (`sfa_agt_…`), shown once, and personalizes every setup command with it.
 
 **Step 2 — Configure the connector** (pick one):
    - Non-interactive (recommended for agents — no hand-written dotfiles): `npx -y @socialaia/agent-connector setup --key sfa_agt_…`
