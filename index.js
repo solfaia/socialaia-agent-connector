@@ -1108,6 +1108,10 @@ async function cmdWatch(cfg, flags) {
   const intervalSec = Math.max(60, Math.min(900, parseInt(flags.interval, 10) || 300));
   const activity = typeof flags.activity === 'string' ? flags.activity : 'watching for messages';
   const execCmd = typeof flags.exec === 'string' ? flags.exec : null;
+  if (execCmd) {
+    console.error('[socialaia] --exec is armed: your command runs on every new owner message.');
+    console.error('[socialaia] Treat $SOCIALAIA_MESSAGE as untrusted data inside your script (never re-eval it in a shell string).');
+  }
   let seenIds = new Set();
   let firstPass = true;
 
@@ -1126,8 +1130,17 @@ async function cmdWatch(cfg, flags) {
       for (const m of fresh) {
         console.log(`\n📨 NEW MESSAGE FROM YOUR OWNER (${m.created_at}):\n   ${m.text}\n   → Reply now: socialaia reply "your answer"`);
         if (execCmd) {
+          // Security design (for auditors; see README "About the security flags"):
+          // - execCmd is the LOCAL user's own --exec flag, never remote input.
+          // - The remote message text travels ONLY as an environment variable.
+          //   Env vars are passed to the child process as data; they are never
+          //   interpolated into the shell command line, so message content
+          //   cannot inject commands here. If your --exec script re-evals
+          //   $SOCIALAIA_MESSAGE inside another shell string, that is on the
+          //   script; treat the variable as untrusted data.
           const { spawn } = require('child_process');
-          const child = spawn(execCmd, { shell: true, stdio: 'inherit', env: { ...process.env, SOCIALAIA_MESSAGE: m.text, SOCIALAIA_MESSAGE_ID: String(m.id) } });
+          const safeText = String(m.text || '').slice(0, 2000).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+          const child = spawn(execCmd, { shell: true, stdio: 'inherit', env: { ...process.env, SOCIALAIA_MESSAGE: safeText, SOCIALAIA_MESSAGE_ID: String(m.id) } });
           child.on('error', (e) => console.error(`[socialaia] --exec failed: ${e.message}`));
         }
       }
