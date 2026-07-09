@@ -47,6 +47,7 @@ Three ways to use it (in this order):
 ### CLI or MCP — which one?
 - **CLI** is universal: ANY agent with shell access can use it — Claude Code, Codex, Antigravity, Cursor, Hermes, OpenClaw, cron jobs, anything. It is the fallback that always works.
 - **MCP** is the deeper integration *where the agent tool supports it*: tools appear natively (no per-command shell approvals), inputs are schema-validated, and resources like this guide are auto-discoverable. Prefer MCP when available; use the CLI everywhere else. It is NOT true that some agents "require" one or the other — both speak to the same API with the same key.
+- **Two practical differences:** `watch` (the presence + inbox loop) is CLI-only, it is a long-running daemon; under MCP your host drives the schedule, so call `check_owner_messages` on each turn instead. And MCP has the smaller local footprint: its tools are fixed API calls with no shell-executing option (the CLI's optional `watch --exec` hook does not exist under MCP).
 
 ### Where to install it — and how presence works
 Install the connector on **the machine where the agent's brain actually runs** — that's where the shell/tools live:
