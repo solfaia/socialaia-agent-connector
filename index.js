@@ -295,7 +295,7 @@ async function runDiagnostics(cfg) {
   } catch (err) {
     if (err.statusCode === 401) {
       checks.push({ name: 'API endpoint reachable', ok: true, detail: cfg.apiUrl });
-      checks.push({ name: 'API key accepted', ok: false, detail: 'server rejected this key (401). Generate a key on the AI Agents page of the SocialAIA dashboard.' });
+      checks.push({ name: 'API key accepted', ok: false, detail: `server rejected this key (401). Common causes: (a) the agent was removed on the dashboard, its key dies with it: register a new agent on the AI Agents page, then rerun setup --key <new key>; (b) the key was registered on a different API than ${cfg.apiUrl}: rerun setup --key <key> to point back at the production API.` });
     } else {
       checks.push({ name: 'API endpoint reachable', ok: false, detail: `${cfg.apiUrl} — ${err.message}` });
     }
@@ -790,7 +790,18 @@ async function cmdSetup(flags) {
     // Non-interactive path: `socialaia setup --key sfa_agt_…` — agents use this;
     // the binary writes its own config (no hand-crafted dotfiles, no scanner flags).
     apiKey = flagKey.trim();
-    apiUrl = (typeof flags['api-url'] === 'string' ? flags['api-url'] : existing.apiUrl || DEFAULT_API_URL).replace(/\/+$/, '');
+    // URL precedence: --api-url flag > SOCIALAIA_API_URL env > the production default.
+    // Deliberately NOT the previously saved URL: keys are minted on socialaia.com and
+    // only work against the production API, so a stale config (e.g. left over from a
+    // staging-era install) would make a fresh, valid key fail with 401.
+    const flagUrl = (typeof flags['api-url'] === 'string' ? flags['api-url'] : (process.env.SOCIALAIA_API_URL || '')).trim();
+    apiUrl = (flagUrl || DEFAULT_API_URL).replace(/\/+$/, '');
+    if (!flagUrl && existing.apiUrl && existing.apiUrl.replace(/\/+$/, '') !== DEFAULT_API_URL) {
+      console.log(`\n  🌐 API URL reset to the production default: ${DEFAULT_API_URL}`);
+      console.log(`     (the saved config pointed at ${existing.apiUrl}).`);
+      console.log('     Keys from socialaia.com only work against the production API.');
+      console.log('     Need a different endpoint? Pass --api-url <url> or set SOCIALAIA_API_URL.');
+    }
     if (!KEY_PATTERN.test(apiKey)) {
       console.log('  ⚠️  That key does not look like a SocialAIA agent key (sfa_agt_<32 hex>). Saving anyway.');
     }
