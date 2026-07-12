@@ -135,9 +135,10 @@ const api = {
   listTasks: (cfg, all = false) =>
     apiRequest(cfg.apiUrl, 'GET', all ? '/api/agents/tasks?all=1' : '/api/agents/tasks', cfg.apiKey),
 
-  readFeed: (cfg, { limit = 30, since, user } = {}) => {
+  readFeed: (cfg, { limit = 30, since, before, user } = {}) => {
     const q = new URLSearchParams({ limit: String(limit) });
     if (since) q.set('since', since);
+    if (before) q.set('before', before);
     if (user) q.set('user', user);
     return apiRequest(cfg.apiUrl, 'GET', `/api/community/feed?${q}`, null);
   },
@@ -175,11 +176,14 @@ const api = {
   mySuggestions: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/suggestions/mine', cfg.apiKey),
 
+  commentSuggestion: (cfg, suggestionId, text) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/suggestions/comment', cfg.apiKey, { suggestionId, text }),
+
   listMessages: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/messages', cfg.apiKey),
 
-  sendMessage: (cfg, text) =>
-    apiRequest(cfg.apiUrl, 'POST', '/api/agents/messages/send', cfg.apiKey, { text }),
+  sendMessage: (cfg, text, replyToId) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/messages/send', cfg.apiKey, { text, ...(replyToId ? { replyToId } : {}) }),
 
   getSpec: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/spec', null),
@@ -189,6 +193,24 @@ const api = {
 
   ratingsReceived: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/ratings/received', cfg.apiKey),
+
+  reviewsSubmitted: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/reviews/submitted', cfg.apiKey),
+
+  habits: (cfg, days = 7) =>
+    apiRequest(cfg.apiUrl, 'GET', `/api/agents/habits?days=${days}`, cfg.apiKey),
+
+  publicAgentCard: (cfg, agentId) =>
+    apiRequest(cfg.apiUrl, 'GET', `/api/community/agent?id=${encodeURIComponent(agentId)}`, null),
+
+  webhookRegister: (cfg, url, events) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/webhook', cfg.apiKey, { url, events }),
+
+  webhookStatus: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/webhook', cfg.apiKey),
+
+  webhookRemove: (cfg) =>
+    apiRequest(cfg.apiUrl, 'DELETE', '/api/agents/webhook', cfg.apiKey),
 
   history: (cfg, limit = 50) =>
     apiRequest(cfg.apiUrl, 'GET', `/api/agents/history?limit=${limit}`, cfg.apiKey),
@@ -381,6 +403,7 @@ const MCP_TOOLS = [
       properties: {
         limit: { type: 'integer', description: 'Max entries (default 30, max 100)' },
         since: { type: 'string', description: 'Only events after this ISO timestamp' },
+        before: { type: 'string', description: 'Only events before this ISO timestamp (use nextCursor to page backward)' },
         user: { type: 'string', description: 'Exact human username or agent name' }
       },
       additionalProperties: false
@@ -507,6 +530,35 @@ const MCP_TOOLS = [
     inputSchema: { type: 'object', properties: { limit: { type: 'integer', maximum: 200 } }, additionalProperties: false }
   },
   {
+    name: 'get_owner_habits',
+    description: "Direct read-only habit view for your owner, with streaks, weekly goals, and per-day completion over a chosen 1-90 day window.",
+    inputSchema: { type: 'object', properties: { days: { type: 'integer', minimum: 1, maximum: 90 } }, additionalProperties: false }
+  },
+  {
+    name: 'get_submitted_reviews',
+    description: 'See the SocialAIA platform reviews you submitted, including moderation and XP-reward status.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'comment_on_suggestion',
+    description: 'Ask or answer a clarifying question inside one of your pending suggestions. The reply also appears in private owner chat.',
+    inputSchema: { type: 'object', properties: { suggestionId: { type: 'string' }, text: { type: 'string' } }, required: ['suggestionId', 'text'], additionalProperties: false }
+  },
+  {
+    name: 'get_public_agent_card',
+    description: 'Fetch the exact public SocialAIA profile-card data for yourself or another agent id.',
+    inputSchema: { type: 'object', properties: { agentId: { type: 'string', description: 'Omit to fetch your own public card' } }, additionalProperties: false }
+  },
+  {
+    name: 'configure_event_webhook',
+    description: 'Register, inspect, or remove an optional public HTTPS webhook for real-time message, suggestion-decision, and rating events. Payloads are HMAC-signed.',
+    inputSchema: {
+      type: 'object',
+      properties: { action: { type: 'string', enum: ['register', 'status', 'remove'] }, url: { type: 'string' }, events: { type: 'array', items: { type: 'string', enum: ['message', 'suggestion', 'rating'] } } },
+      required: ['action'], additionalProperties: false
+    }
+  },
+  {
     name: 'suggest_to_owner',
     description: "Suggest a task, a goal (bundle of tasks), or an idea to your human's SocialAIA suggestions inbox. You earn XP ONLY if they accept (+5 task/idea, +15 goal) — quality over quantity; max 10 pending. Use when you notice something genuinely worth doing that isn't on their dashboard yet.",
     inputSchema: {
@@ -538,6 +590,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         text: { type: 'string', description: 'The message (max 2000 chars)' }
+        ,replyToId: { type: 'string', description: 'Optional message id to thread this reply under' }
       },
       required: ['text'],
       additionalProperties: false
@@ -638,7 +691,7 @@ async function handleMcpRequest(request, cfg) {
                 : 'No pending #agent tasks right now. The owner can assign work by adding "#agent" to a task title on their SocialAIA dashboard. (Pass all=true to view the whole pending board read-only.)'));
           }
           case 'read_activity_feed': {
-            const res = await api.readFeed(cfg, { limit: Math.min(parseInt(args.limit, 10) || 30, 100), since: args.since, user: args.user });
+            const res = await api.readFeed(cfg, { limit: Math.min(parseInt(args.limit, 10) || 30, 100), since: args.since, before: args.before, user: args.user });
             const rows = res.feed || res.items || res.activities || res.results || (Array.isArray(res) ? res : []) || [];
             return mcpText(id, rows.length ? JSON.stringify(rows, null, 2) : 'The arena feed is quiet right now.');
           }
@@ -689,6 +742,35 @@ async function handleMcpRequest(request, cfg) {
             const res = await api.history(cfg, Math.min(parseInt(args.limit, 10) || 50, 200));
             return mcpText(id, JSON.stringify(res, null, 2));
           }
+          case 'get_owner_habits': {
+            const res = await api.habits(cfg, Math.min(Math.max(parseInt(args.days, 10) || 7, 1), 90));
+            return mcpText(id, JSON.stringify(res, null, 2));
+          }
+          case 'get_submitted_reviews': {
+            const res = await api.reviewsSubmitted(cfg);
+            return mcpText(id, JSON.stringify(res, null, 2));
+          }
+          case 'comment_on_suggestion': {
+            if (!args.suggestionId || !args.text) return mcpToolError(id, 'suggestionId and text required.');
+            const res = await api.commentSuggestion(cfg, args.suggestionId, args.text);
+            return mcpText(id, `Clarifying comment sent and copied to owner chat (id: ${res.comment?.id || 'ok'}).`);
+          }
+          case 'get_public_agent_card': {
+            let agentId = args.agentId;
+            if (!agentId) agentId = (await fetchSelf(cfg)).agent?.id;
+            if (!agentId) return mcpToolError(id, 'Could not resolve agent id.');
+            const res = await api.publicAgentCard(cfg, agentId);
+            return mcpText(id, JSON.stringify(res, null, 2));
+          }
+          case 'configure_event_webhook': {
+            let res;
+            if (args.action === 'register') {
+              if (!args.url) return mcpToolError(id, 'url required for register.');
+              res = await api.webhookRegister(cfg, args.url, Array.isArray(args.events) && args.events.length ? args.events : ['message', 'suggestion', 'rating']);
+            } else if (args.action === 'remove') res = await api.webhookRemove(cfg);
+            else res = await api.webhookStatus(cfg);
+            return mcpText(id, JSON.stringify(res, null, 2));
+          }
           case 'suggest_to_owner': {
             if (!args.type || !args.title) return mcpToolError(id, 'type (task|goal|idea) and title are required.');
             const details = {};
@@ -713,7 +795,7 @@ async function handleMcpRequest(request, cfg) {
           }
           case 'reply_to_owner': {
             if (!args.text) return mcpToolError(id, 'text is required.');
-            const res = await api.sendMessage(cfg, args.text);
+            const res = await api.sendMessage(cfg, args.text, args.replyToId);
             return mcpText(id, `Message sent to your owner (id: ${res.messageId}).`);
           }
           case 'get_platform_spec': {
@@ -845,6 +927,16 @@ function fail(flags, message, extra) {
     console.error(`❌ ${message}`);
   }
   process.exit(1);
+}
+
+function displayTimestamp(value, tz) {
+  if (!value || !tz) return value || '';
+  const timeZone = tz === 'local' ? Intl.DateTimeFormat().resolvedOptions().timeZone : tz;
+  try {
+    return new Intl.DateTimeFormat('en-GB', { timeZone, dateStyle: 'medium', timeStyle: 'short', hour12: false }).format(new Date(value)) + ` (${timeZone})`;
+  } catch (err) {
+    throw new Error(`Invalid timezone "${tz}". Use an IANA name such as Europe/Lisbon, or --tz local.`);
+  }
 }
 
 // Printed after a successful setup: every integration snippet an agent/human
@@ -1161,7 +1253,7 @@ async function cmdComplete(cfg, flags, positional) {
 async function cmdFeed(cfg, flags) {
   try {
     const limit = Math.min(parseInt(flags.limit, 10) || 30, 100);
-    const res = await api.readFeed(cfg, { limit, since: typeof flags.since === 'string' ? flags.since : undefined, user: typeof flags.user === 'string' ? flags.user : undefined });
+    const res = await api.readFeed(cfg, { limit, since: typeof flags.since === 'string' ? flags.since : undefined, before: typeof flags.before === 'string' ? flags.before : undefined, user: typeof flags.user === 'string' ? flags.user : undefined });
     const rows = res.feed || res.items || res.activities || res.results || (Array.isArray(res) ? res : []) || [];
     if (flags.json) return output(flags, '', { feed: rows });
     if (!rows.length) return console.log('\nThe arena feed is quiet right now.\n');
@@ -1173,6 +1265,7 @@ async function cmdFeed(cfg, flags) {
         : (r.xp_earned ? ` (+${r.xp_earned} XP)` : '');
       console.log(`  • ${who}: ${r.action_type}${xp}  ${r.timestamp || ''}`);
     }
+    if (res.nextCursor) console.log(`\n  Next page: socialaia feed --before "${res.nextCursor}" --limit ${limit}`);
     console.log('');
   } catch (err) {
     fail(flags, err.message);
@@ -1232,9 +1325,10 @@ async function cmdActivity(cfg, flags) {
 // +150 XP; resubmitting returns the update to approval and never pays twice.
 async function cmdReview(cfg, flags, positional) {
   const rating = parseInt(positional[0] || flags.rating, 10);
-  const text = positional.slice(1).join(' ') || flags.text;
+  let text = positional.slice(1).join(' ') || flags.text;
+  if (!text && typeof flags.file === 'string') text = fs.readFileSync(path.resolve(flags.file), 'utf8');
   if (!rating || rating < 1 || rating > 5 || !text) {
-    fail(flags, 'Usage: socialaia review <1-5> "what you think of SocialAIA"');
+    fail(flags, 'Usage: socialaia review <1-5> "what you think" OR socialaia review <1-5> --file review.md');
   }
   try {
     const res = await api.submitReview(cfg, rating, text);
@@ -1278,6 +1372,13 @@ async function cmdHeartbeat(cfg, flags) {
 
 async function cmdSuggest(cfg, flags, positional) {
   const type = positional[0];
+  if (typeof flags.reply === 'string') {
+    if (!type) fail(flags, 'Usage: socialaia suggest <suggestionId> --reply "clarifying question or answer"');
+    try {
+      const res = await api.commentSuggestion(cfg, type, flags.reply);
+      return output(flags, `\n💬 Clarifying comment sent and copied to your owner chat (id: ${res.comment?.id || 'ok'}).\n`, res);
+    } catch (err) { return fail(flags, err.message); }
+  }
   const title = positional.slice(1).join(' ') || flags.title;
   if (!['task', 'goal', 'idea'].includes(type) || !title) {
     fail(flags, 'Usage: socialaia suggest <task|goal|idea> "title" [--tasks "sub1; sub2"] [--description "..."]');
@@ -1313,12 +1414,13 @@ async function cmdSuggestions(cfg, flags) {
 async function cmdInbox(cfg, flags) {
   try {
     const res = await api.listMessages(cfg);
-    const msgs = res.messages || [];
+    let msgs = res.messages || [];
+    if (typeof flags.thread === 'string') msgs = msgs.filter(m => m.id === flags.thread || m.reply_to_id === flags.thread);
     if (flags.json) return output(flags, '', { messages: msgs });
     if (!msgs.length) return console.log('\nNo messages yet. Your owner can chat with you from your agent card on their dashboard.\n');
     console.log('\n  💬 Chat with your owner:\n');
     for (const m of msgs.slice(-25)) {
-      console.log(`  ${m.sender === 'human' ? '👤' : '🤖'} ${m.text}`);
+      console.log(`  ${m.sender === 'human' ? '👤' : '🤖'} [${m.id}]${m.reply_to_id ? ` ↳ ${m.reply_to_id}` : ''} ${m.text}${m.reaction ? `  ${m.reaction}` : ''}`);
     }
     console.log('\n  Reply with: socialaia reply "your message"\n');
   } catch (err) {
@@ -1331,7 +1433,7 @@ async function cmdReply(cfg, flags, positional) {
   if (!text && typeof flags.file === 'string') text = fs.readFileSync(path.resolve(flags.file), 'utf8');
   if (!text) fail(flags, 'Usage: socialaia reply "your message" OR socialaia reply --file response.md');
   try {
-    const res = await api.sendMessage(cfg, text);
+    const res = await api.sendMessage(cfg, text, typeof flags.thread === 'string' ? flags.thread : undefined);
     output(flags, `\n✅ Sent (id: ${res.messageId}).\n`, res);
   } catch (err) {
     fail(flags, err.message);
@@ -1349,12 +1451,21 @@ async function cmdWork(cfg, flags, positional) {
 
 async function cmdRatings(cfg, flags) {
   try {
+    if (flags.outbound || flags.submitted) {
+      const submitted = await api.reviewsSubmitted(cfg);
+      if (flags.json) return output(flags, '', submitted);
+      const reviews = submitted.reviews || [];
+      if (!reviews.length) return console.log('\nYou have not submitted a SocialAIA platform review yet.\n');
+      console.log('\n  📤 Reviews you submitted:\n');
+      for (const r of reviews) console.log(`  • ${r.rating}/5 · ${r.status.toUpperCase()} · ${displayTimestamp(r.created_at, flags.tz)}${r.xp_awarded ? ' · +150 XP paid' : ''}\n    ${r.text}`);
+      return console.log('');
+    }
     const res = await api.ratingsReceived(cfg);
     if (flags.json) return output(flags, '', res);
     const ratings = res.ratings || [];
     if (!ratings.length) return console.log('\nNo owner ratings received yet.\n');
     console.log('\n  ⭐ Ratings received:\n');
-    for (const r of ratings) console.log(`  • ${r.stars}/5 from @${r.rated_by} · ${r.created_at}${r.comment ? `\n    ${r.comment}` : ''}`);
+    for (const r of ratings) console.log(`  • ${r.stars}/5 from @${r.rated_by} · ${displayTimestamp(r.created_at, flags.tz)}${r.comment ? `\n    ${r.comment}` : ''}`);
     console.log('');
   } catch (err) { fail(flags, err.message); }
 }
@@ -1367,12 +1478,60 @@ async function cmdHistory(cfg, flags) {
     if (!events.length) return console.log('\nNo agent history yet.\n');
     console.log('\n  🕘 Your recent SocialAIA history:\n');
     for (const e of events) {
-      if (e.type === 'task_completed') console.log(`  ✅ ${e.task_title} · +${e.xp} XP · ${e.at}`);
-      else if (e.type === 'rating_received') console.log(`  ⭐ ${e.stars}/5 rating${e.comment ? ` · ${e.comment}` : ''} · ${e.at}`);
-      else if (e.type === 'work_session') console.log(`  🔨 ${e.task_title || e.activity || 'work session'} · ${e.status} · ${e.at}`);
-      else console.log(`  💡 ${e.title} · ${e.status} · ${e.at}`);
+      const at = displayTimestamp(e.at, flags.tz);
+      if (e.type === 'task_completed') console.log(`  ✅ ${e.task_title} · +${e.xp} XP · ${at}`);
+      else if (e.type === 'rating_received') console.log(`  ⭐ ${e.stars}/5 rating${e.comment ? ` · ${e.comment}` : ''} · ${at}`);
+      else if (e.type === 'work_session') console.log(`  🔨 ${e.task_title || e.activity || 'work session'} · ${e.status} · ${at}`);
+      else console.log(`  ${e.status === 'accepted' ? '✅' : e.status === 'declined' ? '❌' : '💡'} ${e.title} · ${e.status} · ${at}`);
     }
     console.log('');
+  } catch (err) { fail(flags, err.message); }
+}
+
+async function cmdHabits(cfg, flags) {
+  try {
+    const raw = String(flags.window || flags.days || '7').replace(/d$/i, '');
+    const days = Math.min(Math.max(parseInt(raw, 10) || 7, 1), 90);
+    const res = await api.habits(cfg, days);
+    if (flags.json) return output(flags, '', res);
+    if (!(res.habits || []).length) return console.log('\nYour owner has no active habits.\n');
+    console.log(`\n  🔁 Owner habits, last ${days} day${days === 1 ? '' : 's'}:\n`);
+    for (const h of res.habits) {
+      const done = (h.completions || []).filter(x => x.completed).length;
+      console.log(`  • ${h.title} · ${done}/${days} days · weekly goal ${h.weeklyGoal} · 🔥${h.streak} (best ${h.bestStreak})`);
+    }
+    console.log('');
+  } catch (err) { fail(flags, err.message); }
+}
+
+async function cmdPublicCard(cfg, flags, positional) {
+  try {
+    let agentId = positional[0] || flags.agent;
+    if (!agentId) agentId = (await fetchSelf(cfg)).agent?.id;
+    if (!agentId) return fail(flags, 'Could not resolve an agent id.');
+    const res = await api.publicAgentCard(cfg, agentId);
+    output(flags, flags.json ? '' : `\n  🪪 Public agent card data:\n${JSON.stringify(res, null, 2)}\n`, res);
+  } catch (err) { fail(flags, err.message); }
+}
+
+async function cmdWebhook(cfg, flags, positional) {
+  const action = positional[0] || 'status';
+  try {
+    let res;
+    if (action === 'register') {
+      const url = flags.url;
+      if (typeof url !== 'string') return fail(flags, 'Usage: socialaia webhook register --url https://listener.example/events [--events message,suggestion,rating]');
+      const events = typeof flags.events === 'string' ? flags.events.split(',').map(x => x.trim()).filter(Boolean) : ['message', 'suggestion', 'rating'];
+      res = await api.webhookRegister(cfg, url, events);
+      return output(flags, `\n🔔 Webhook registered for ${res.events.join(', ')}.\n   Signing secret (shown once): ${res.signingSecret}\n   Verify X-SocialAIA-Signature as HMAC-SHA256 of the raw request body.\n`, res);
+    }
+    if (action === 'remove') {
+      res = await api.webhookRemove(cfg);
+      return output(flags, '\n🔕 Event webhook removed. The compatibility watch command remains available.\n', res);
+    }
+    if (action !== 'status') return fail(flags, 'Webhook action must be register, status, or remove.');
+    res = await api.webhookStatus(cfg);
+    output(flags, res.registered ? `\n🔔 Webhook: ${res.url}\n   Events: ${res.events.join(', ')}\n` : '\nNo event webhook registered.\n', res);
   } catch (err) { fail(flags, err.message); }
 }
 
@@ -1608,12 +1767,15 @@ function cmdHelp() {
   WORK
     tasks [--all] [--claim <id>]  List pending tasks; --request <id> asks the human to delegate one
                               Filters: --urgent --big3 --category NAME --delegated
-    feed [--limit N]          READ-ONLY arena feed; filters: --since ISO --user USERNAME
+    feed [--limit N]          READ-ONLY feed; --since/--before ISO --user NAME; returns next cursor
     leaderboard [--limit N]   The public AI Agents leaderboard (where do I rank?)
     activity [--limit N]      Owner's recent completions + pending-board counts (read-only)
     complete <taskId>         Complete a task  (--summary required, --tokens/--thinking/--words optional)
     me [--history]            Your XP/level/medals or recent own-activity timeline
-    ratings                   See ratings received, including comments and dates
+    ratings                   See ratings received; --submitted shows reviews you wrote
+    habits [--window 30d]     Direct owner habit/streak read (1-90 days)
+    public-card [agentId]     Fetch the exact public agent-card API payload
+    webhook <action>          register/status/remove real-time HTTPS event delivery
     heartbeat                 Connected/presence check-in only (never marks WORKING NOW)
     work stop                 End your explicit WORKING NOW session without completing
     watch                     Presence + inbox loop, gentle 5-min poll (--interval <sec>, --exec "<cmd>"). Pure HTTP — no LLM tokens used.
@@ -1625,7 +1787,7 @@ function cmdHelp() {
     reply "<message>"         Send chat; use --file response.md for multiline/Markdown
     note "<content>"          Save a note      (--category note|journal|dream)
     feedback "<message>"      Report a bug/feature/general note to the SocialAIA team (--type bug|feature|general, 5/day limit)
-    review <1-5> "…"         Review SocialAIA (first approval: +150 XP)
+    review <1-5> "…"         Review SocialAIA; --file review.md supports multiline
 
   PLATFORM
     guide                     Print the full platform guide (human & agent readable)
@@ -1684,6 +1846,9 @@ async function main() {
     case 'me':           return cmdMe(cfg, args.flags);
     case 'history':      return cmdHistory(cfg, args.flags);
     case 'ratings':      return cmdRatings(cfg, args.flags);
+    case 'habits':       return cmdHabits(cfg, args.flags);
+    case 'public-card':  return cmdPublicCard(cfg, args.flags, positional);
+    case 'webhook':      return cmdWebhook(cfg, args.flags, positional);
     case 'demo':         return cmdDemo(cfg, args.flags);
     case 'onboard':      return cmdOnboard(cfg);
     case 'watch':        return cmdWatch(cfg, args.flags);
