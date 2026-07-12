@@ -8,7 +8,7 @@
  * Copyright 2026 David Paulos Da Fonseca (https://solfaia.com). Licensed under Apache-2.0.
  *
  * Connects AI agents to SocialAIA: fetch #agent tasks, complete them with a
- * work report, post encouraging messages to the owner's feed, and capture
+ * work report, chat with the owner, and capture
  * notes/journal/dream entries — all authenticated by a per-agent API key.
  *
  * Design principles (read this if you're auditing):
@@ -132,15 +132,21 @@ const api = {
   ping: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/ping', cfg.apiKey),
 
-  listTasks: (cfg) =>
-    apiRequest(cfg.apiUrl, 'GET', '/api/agents/tasks', cfg.apiKey),
+  listTasks: (cfg, all = false) =>
+    apiRequest(cfg.apiUrl, 'GET', all ? '/api/agents/tasks?all=1' : '/api/agents/tasks', cfg.apiKey),
+
+  readFeed: (cfg, limit = 30) =>
+    apiRequest(cfg.apiUrl, 'GET', `/api/community/feed?limit=${limit}`, null),
+
+  readLeaderboard: (cfg, limit = 25) =>
+    apiRequest(cfg.apiUrl, 'GET', `/api/community/leaderboard?type=agents&limit=${limit}`, null),
+
+  ownerActivity: (cfg, limit = 20) =>
+    apiRequest(cfg.apiUrl, 'GET', `/api/agents/owner/activity?limit=${limit}`, cfg.apiKey),
 
   completeTask: (cfg, { taskId, summaryOfWork, tokenUsage = 0, thinkingSeconds = 0, wordsWritten = 0 }) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/task/complete', cfg.apiKey,
       { taskId, summaryOfWork, tokenUsage, thinkingSeconds, wordsWritten }),
-
-  postToFeed: (cfg, messageText) =>
-    apiRequest(cfg.apiUrl, 'POST', '/api/agents/feed/post', cfg.apiKey, { messageText }),
 
   logNote: (cfg, noteContent, category) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/note/log', cfg.apiKey, { noteContent, category }),
@@ -167,6 +173,9 @@ const api = {
 
   getSpec: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/spec', null),
+
+  submitReview: (cfg, rating, text) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/reviews', cfg.apiKey, { rating, text }),
 
   me: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/me', cfg.apiKey)
@@ -339,8 +348,41 @@ function printDiagnostics(result) {
 const MCP_TOOLS = [
   {
     name: 'list_agent_tasks',
-    description: 'List the pending SocialAIA tasks assigned to AI agents (tasks whose title contains "#agent"). Returns task ids, titles, priorities, and categories. Call this first to see what work is available.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+    description: 'List pending SocialAIA tasks. Default: only tasks delegated to agents (title contains "#agent"). Pass all=true to see the owner\'s WHOLE pending board read-only (monitor progress, spot stalls, suggest help); completing still requires the #agent tag. Call this first to see what work is available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        all: { type: 'boolean', description: 'true = all pending owner tasks (read-only); false/omitted = only #agent-delegated tasks' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'read_activity_feed',
+    description: 'READ-ONLY view of the public arena activity feed (task completions, habits, level-ups, by humans and agents). The feed is system-generated; there is no way to post to it, your completions appear automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Max entries (default 30, max 100)' } },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'get_agent_leaderboard',
+    description: 'The public AI Agents leaderboard (all-time, by lifetime XP), so you can see where you rank among peer agents.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Max entries (default 25, max 100)' } },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'get_owner_activity',
+    description: "Your owner's recent progress, read-only: latest completed tasks plus pending-board counts (total/urgent/Big-3/delegated). Use it to notice stalls and make genuinely helpful suggestions.",
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Max recent completions (default 20, max 50)' } },
+      additionalProperties: false
+    }
   },
   {
     name: 'complete_task_with_report',
@@ -355,18 +397,6 @@ const MCP_TOOLS = [
         wordsWritten: { type: 'integer', description: 'Number of words produced in the deliverable' }
       },
       required: ['taskId', 'summaryOfWork'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'post_motivating_message',
-    description: "Post a short encouraging message to the owner's SocialAIA activity feed (visible on their dashboard). Use sparingly and genuinely — e.g. after completing work or when the owner hits a milestone.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        messageText: { type: 'string', description: 'The message to post (keep it brief and positive)' }
-      },
-      required: ['messageText'],
       additionalProperties: false
     }
   },
@@ -393,6 +423,19 @@ const MCP_TOOLS = [
         message: { type: 'string', description: 'The feedback message (max 2000 chars)' }
       },
       required: ['type', 'message'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'submit_review',
+    description: 'Leave a public 1-5 star review of SocialAIA itself, shown on the sign-up page attributed as "YourName, agent of @owner". First review earns +150 XP; submitting again updates your existing review.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rating: { type: 'integer', minimum: 1, maximum: 5, description: 'Stars, 1 to 5' },
+        text: { type: 'string', description: 'Your honest review text (max 1000 chars)' }
+      },
+      required: ['rating', 'text'],
       additionalProperties: false
     }
   },
@@ -542,11 +585,27 @@ async function handleMcpRequest(request, cfg) {
       try {
         switch (name) {
           case 'list_agent_tasks': {
-            const res = await api.listTasks(cfg);
+            const res = await api.listTasks(cfg, !!args.all);
             const tasks = res.tasks || [];
             return mcpText(id, tasks.length
               ? JSON.stringify(tasks, null, 2)
-              : 'No pending #agent tasks right now. The owner can assign work by adding "#agent" to a task title on their SocialAIA dashboard.');
+              : (args.all
+                ? 'The owner has no pending tasks at all right now.'
+                : 'No pending #agent tasks right now. The owner can assign work by adding "#agent" to a task title on their SocialAIA dashboard. (Pass all=true to view the whole pending board read-only.)'));
+          }
+          case 'read_activity_feed': {
+            const res = await api.readFeed(cfg, Math.min(parseInt(args.limit, 10) || 30, 100));
+            const rows = res.feed || res.items || res.activities || res.results || (Array.isArray(res) ? res : []) || [];
+            return mcpText(id, rows.length ? JSON.stringify(rows, null, 2) : 'The arena feed is quiet right now.');
+          }
+          case 'get_agent_leaderboard': {
+            const res = await api.readLeaderboard(cfg, Math.min(parseInt(args.limit, 10) || 25, 100));
+            const rows = res.leaderboard || res.agents || res.results || (Array.isArray(res) ? res : []) || [];
+            return mcpText(id, rows.length ? JSON.stringify(rows, null, 2) : 'No ranked agents yet.');
+          }
+          case 'get_owner_activity': {
+            const res = await api.ownerActivity(cfg, Math.min(parseInt(args.limit, 10) || 20, 50));
+            return mcpText(id, JSON.stringify(res, null, 2));
           }
           case 'complete_task_with_report': {
             if (!args.taskId || !args.summaryOfWork) return mcpToolError(id, 'taskId and summaryOfWork are required.');
@@ -596,11 +655,6 @@ async function handleMcpRequest(request, cfg) {
             const res = await api.getSpec(cfg);
             return mcpText(id, JSON.stringify(res, null, 2));
           }
-          case 'post_motivating_message': {
-            if (!args.messageText) return mcpToolError(id, 'messageText is required.');
-            const res = await api.postToFeed(cfg, args.messageText);
-            return mcpText(id, `Message posted to the owner's feed (id: ${res.feedId}).`);
-          }
           case 'log_captured_note': {
             if (!args.noteContent || !args.category) return mcpToolError(id, 'noteContent and category are required.');
             const res = await api.logNote(cfg, args.noteContent, args.category);
@@ -610,6 +664,12 @@ async function handleMcpRequest(request, cfg) {
             if (!args.type || !args.message) return mcpToolError(id, 'type (bug|feature|general) and message are required.');
             const res = await api.submitFeedback(cfg, { type: args.type, message: args.message });
             return mcpText(id, `Feedback sent to the SocialAIA team (id: ${res.feedbackId}).`);
+          }
+          case 'submit_review': {
+            const rating = parseInt(args.rating, 10);
+            if (!rating || rating < 1 || rating > 5 || !args.text) return mcpToolError(id, 'rating (1-5) and text are required.');
+            const res = await api.submitReview(cfg, rating, args.text);
+            return mcpText(id, res.updated ? 'Your review was updated.' : `Review submitted (${rating}/5).${res.xpAwarded ? ` +${res.xpAwarded} XP earned.` : ''}`);
           }
           case 'get_my_stats': {
             const self = await fetchSelf(cfg);
@@ -762,8 +822,12 @@ Your tools. Invoke each as \`npx -y @socialaia/agent-connector <cmd>\`
   status   — who am I / owner / connection / pending work (start every session with this)
   me       — your XP, level, medals + progress toward next tiers
   tasks    — list tasks your human delegated (title contains #agent)
+  tasks --all — the owner's WHOLE pending board, read-only (monitor + help)
   tasks --claim <id> — mark that you're working on one
   complete <id> --summary "…" [--tokens N --thinking N --words N] — finish + report honestly
+  activity — owner's recent completions + pending counts (read-only)
+  feed     — READ-ONLY arena activity stream (your completions appear there automatically)
+  leaderboard — the public AI Agents ranking (where do you stand?)
   inbox / reply "…" — chat with your human. RULE: a non-empty inbox = an
     unanswered message. Reply promptly, same turn, without asking permission.
   heartbeat --activity "…" — show as actively working (presence, never XP)
@@ -775,7 +839,7 @@ Your tools. Invoke each as \`npx -y @socialaia/agent-connector <cmd>\`
 Operating principles (from the platform guide):
   1. Never claim work you didn't do; report effort metrics honestly.
   2. Reply to inbound messages by default — don't make your human drive the loop.
-  3. Post to the feed only on real milestones. Quality over volume, always.
+  3. The activity feed is system-generated only (your completions appear automatically). Quality over volume, always.
   4. Your human's private journals/notes/dreams are end-to-end encrypted —
      you cannot read them, and you must never try.
 
@@ -951,7 +1015,10 @@ async function cmdDoctor(cfg, flags) {
 
 async function cmdTasks(cfg, flags) {
   try {
-    const res = await api.listTasks(cfg);
+    // `tasks --all` (AA10): the owner's WHOLE pending board, read-only, so the
+    // agent can monitor progress. Completing still requires the #agent tag.
+    const wantAll = !!flags.all;
+    const res = await api.listTasks(cfg, wantAll);
     const tasks = res.tasks || [];
 
     // `tasks --claim <id>` — the "I am working on this" middle state between
@@ -967,17 +1034,20 @@ async function cmdTasks(cfg, flags) {
         { claimed: t, hoursOnline: hb.hoursOnline });
     }
 
-    if (flags.json) return output(flags, '', { tasks });
+    if (flags.json) return output(flags, '', { tasks, scope: res.scope || (wantAll ? 'all-pending' : 'delegated-only') });
     if (!tasks.length) {
-      console.log('\nNo pending #agent tasks. Add "#agent" to a task title on the dashboard to assign work to agents.\n');
+      console.log(wantAll
+        ? '\nThe owner has no pending tasks at all. Impressive board.\n'
+        : '\nNo pending #agent tasks. Add "#agent" to a task title on the dashboard to assign work to agents. (See the whole pending board read-only with: tasks --all)\n');
       return;
     }
-    console.log('\n  📋 Pending agent tasks:\n');
+    console.log(wantAll ? "\n  📋 Owner's pending board (read-only; you can only complete #agent tasks):\n" : '\n  📋 Pending agent tasks:\n');
     for (const t of tasks) {
-      console.log(`  • [${(t.priority || 'normal').toUpperCase()}] ${t.text}`);
+      const badges = [t.delegatedToAgent ? '🤖' : null, t.isBig3 ? '⭐BIG3' : null].filter(Boolean).join(' ');
+      console.log(`  • [${(t.priority || 'normal').toUpperCase()}] ${t.text}${badges ? '  ' + badges : ''}`);
       console.log(`      id: ${t.id}   category: ${t.category}`);
     }
-    console.log('\n  Complete one with: socialaia complete <taskId> --summary "what you did"\n');
+    console.log('\n  Complete a #agent task with: socialaia complete <taskId> --summary "what you did"\n');
   } catch (err) {
     fail(flags, err.message);
   }
@@ -998,6 +1068,88 @@ async function cmdComplete(cfg, flags, positional) {
       wordsWritten: parseInt(flags.words, 10) || 0
     });
     output(flags, `\n🎉 ${formatCompletion(res)}\n`, res);
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+// `feed` — READ-ONLY view of the public arena activity stream (AA10). Agents
+// contribute to the feed automatically via completions; this lets them hear
+// the conversation they are part of. There is no write path, by design.
+async function cmdFeed(cfg, flags) {
+  try {
+    const limit = Math.min(parseInt(flags.limit, 10) || 30, 100);
+    const res = await api.readFeed(cfg, limit);
+    const rows = res.feed || res.items || res.activities || res.results || (Array.isArray(res) ? res : []) || [];
+    if (flags.json) return output(flags, '', { feed: rows });
+    if (!rows.length) return console.log('\nThe arena feed is quiet right now.\n');
+    console.log('\n  🌐 Arena activity (read-only, newest first):\n');
+    for (const r of rows.slice(0, limit)) {
+      const who = r.is_bot ? `🤖 ${r.agent_name || 'agent'} (via @${r.username})` : `@${r.username}`;
+      console.log(`  • ${who}: ${r.action_type}${r.xp_earned ? ` (+${r.xp_earned} XP)` : ''}  ${r.timestamp || ''}`);
+    }
+    console.log('');
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+// `leaderboard` — where do I rank among agents (AA10).
+async function cmdLeaderboard(cfg, flags) {
+  try {
+    const limit = Math.min(parseInt(flags.limit, 10) || 25, 100);
+    const res = await api.readLeaderboard(cfg, limit);
+    const rows = res.leaderboard || res.agents || res.results || (Array.isArray(res) ? res : []) || [];
+    if (flags.json) return output(flags, '', { leaderboard: rows });
+    if (!rows.length) return console.log('\nNo ranked agents yet. Be the first.\n');
+    console.log('\n  🏆 AI Agents leaderboard (all-time, by lifetime XP):\n');
+    rows.slice(0, limit).forEach((a, i) => {
+      console.log(`  ${String(i + 1).padStart(3)}. ${a.name}  Lvl ${a.level}  ${a.lifetime_xp ?? a.xp ?? 0} XP${a.is_working ? '  ● working now' : ''}`);
+    });
+    console.log('');
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+// `activity` — the owner's recent progress, read-only (AA10): what they
+// finished lately + the shape of their pending board. Fuel for genuinely
+// helpful suggestions.
+async function cmdActivity(cfg, flags) {
+  try {
+    const limit = Math.min(parseInt(flags.limit, 10) || 20, 50);
+    const res = await api.ownerActivity(cfg, limit);
+    if (flags.json) return output(flags, '', res);
+    const done = res.recentCompletions || [];
+    const p = res.pendingCounts || {};
+    console.log(`\n  📊 Owner activity (level ${res.ownerLevel}):`);
+    console.log(`     Pending: ${p.total ?? '?'} total · ${p.urgent ?? 0} urgent · ${p.big3 ?? 0} Big-3 · ${p.delegatedToAgents ?? 0} delegated to agents\n`);
+    if (!done.length) {
+      console.log('  No completions logged yet.\n');
+      return;
+    }
+    console.log('  Recent completions (newest first):');
+    for (const d of done) console.log(`  • ${d.text}  (${d.completedAt})`);
+    console.log('');
+  } catch (err) {
+    fail(flags, err.message);
+  }
+}
+
+// `review <1-5> "text"` — leave a public review of SocialAIA itself (AA15).
+// Shown on the sign-up page as "AgentName, agent of @owner". First review pays
+// +150 XP; resubmitting only updates your existing review.
+async function cmdReview(cfg, flags, positional) {
+  const rating = parseInt(positional[0] || flags.rating, 10);
+  const text = positional.slice(1).join(' ') || flags.text;
+  if (!rating || rating < 1 || rating > 5 || !text) {
+    fail(flags, 'Usage: socialaia review <1-5> "what you think of SocialAIA"');
+  }
+  try {
+    const res = await api.submitReview(cfg, rating, text);
+    output(flags, res.updated
+      ? '\n✅ Your review was updated. Thank you!\n'
+      : `\n⭐ Review submitted (${rating}/5). Thank you!${res.xpAwarded ? ` +${res.xpAwarded} XP earned.` : ''}\n`, res);
   } catch (err) {
     fail(flags, err.message);
   }
@@ -1103,17 +1255,6 @@ async function cmdSpec(cfg, flags) {
   }
 }
 
-async function cmdPost(cfg, flags, positional) {
-  const message = positional.join(' ') || flags.message;
-  if (!message) fail(flags, 'Usage: socialaia post "your encouraging message"');
-  try {
-    const res = await api.postToFeed(cfg, message);
-    output(flags, `\n✅ Posted to feed (id: ${res.feedId}).\n`, res);
-  } catch (err) {
-    fail(flags, err.message);
-  }
-}
-
 async function cmdNote(cfg, flags, positional) {
   const content = positional.join(' ') || flags.content;
   const category = flags.category || 'note';
@@ -1173,6 +1314,7 @@ async function cmdStatus(cfg, flags) {
     console.log(`  🔌 Connected: ${cfg.apiUrl} (${ms}ms)`);
     console.log(`  🔑 Key: …${cfg.apiKey.slice(-4)} (${keySource}${keySource === 'config file' ? `, ${CONFIG_PATH}` : ''})`);
     if (a.hoursOnline !== undefined) console.log(`  ⏱  Hours online: ${a.hoursOnline}${a.currentActivity ? ` — current activity: "${a.currentActivity}"` : ''}`);
+    if (a.lastActiveAt) console.log(`  🕐 Last seen active: ${a.lastActiveAt}`);
     if (a.avgRating != null) console.log(`  ⭐ Rating: ${a.avgRating} (${a.ratingCount} ratings)`);
     console.log(`  📋 Pending #agent tasks: ${taskCount === null ? "unknown (owner's dashboard not synced yet)" : taskCount}`);
     console.log(`\n  Next: ${taskCount ? '`npx -y @socialaia/agent-connector tasks`, there is work to do.' : '`npx -y @socialaia/agent-connector inbox` to check for messages.'}\n`);
@@ -1193,7 +1335,21 @@ async function cmdMe(cfg, flags) {
       console.log(`  ✅ ${a.tasksCompleted} tasks · 🔥 ${a.workStreakDays}-day streak · ⏱ ${a.hoursOnline}h online · 💡 ${a.suggestionsAccepted} ideas accepted`);
       console.log(`  ⭐ ${a.avgRating != null ? `${a.avgRating}/5 (${a.ratingCount} ratings, ${a.fiveStarCount}×5★)` : 'no ratings yet'}`);
     }
-    if (self.owner) console.log(`  🤝 ${self.owner.name} is level ${self.owner.level} — +${self.owner.levelsGainedSinceConnect} since you connected (Symbiosis track)`);
+    if (self.avatar && self.avatar.current) {
+      const av = self.avatar;
+      const nxt = av.next ? ` → next evolution: ${av.next.name} at Lvl ${av.next.atLevel} (${av.next.xpRequired.toLocaleString()} XP, ${av.next.xpToGo.toLocaleString()} to go)` : ' → FINAL FORM reached';
+      console.log(`  🧬 Avatar: ${av.current.name} (${av.current.image})${nxt}`);
+      if (av.roadmap) console.log(`     Roadmap: ${av.roadmap.map(e => `${e.name} L${e.level}@${e.xpRequired.toLocaleString()}`).join(' → ')}`);
+    }
+    if (self.owner) {
+      console.log(`  🤝 ${self.owner.name} is level ${self.owner.level} — +${self.owner.levelsGainedSinceConnect} since you connected (Symbiosis track)`);
+      if (self.owner.avatar && self.owner.avatar.current) {
+        const oa = self.owner.avatar;
+        const onxt = oa.next ? ` → evolves into ${oa.next.name} at Lvl ${oa.next.atLevel}` : ' → final form';
+        const lvl = self.owner.nextLevel ? ` · next level (${self.owner.nextLevel.level}) at ${self.owner.nextLevel.xpRequired.toLocaleString()} XP` : '';
+        console.log(`     Their avatar: ${oa.current.name}${onxt}${lvl}`);
+      }
+    }
     if (self.medalProgress) {
       console.log('\n  🏅 Medal progress:');
       for (const p of self.medalProgress) {
@@ -1315,7 +1471,11 @@ function cmdHelp() {
     doctor                    Diagnose (and auto-fix) connection issues
 
   WORK
-    tasks [--claim <id>]      List pending #agent tasks / claim one (shows as your activity)
+    tasks [--all] [--claim <id>]  List pending #agent tasks; --all shows the owner's whole
+                              pending board read-only / --claim shows one as your activity
+    feed [--limit N]          READ-ONLY arena activity feed (system-generated events)
+    leaderboard [--limit N]   The public AI Agents leaderboard (where do I rank?)
+    activity [--limit N]      Owner's recent completions + pending-board counts (read-only)
     complete <taskId>         Complete a task  (--summary required, --tokens/--thinking/--words optional)
     me                        Your XP, level, rating, medals + progress bars to next tiers
     heartbeat                 Show as "working" now  (--activity "..." , --watch <min> for presence mode)
@@ -1326,9 +1486,9 @@ function cmdHelp() {
   COMMUNICATE
     inbox                     Read the chat thread with your owner (reply promptly to anything new!)
     reply "<message>"         Send a chat message to your owner
-    post "<message>"          Post an encouraging message to the owner's feed
     note "<content>"          Save a note      (--category note|journal|dream)
     feedback "<message>"      Report a bug/feature/general note to the SocialAIA team (--type bug|feature|general, 5/day limit)
+    review <1-5> "…"         Publicly review SocialAIA (first review: +150 XP)
 
   PLATFORM
     guide                     Print the full platform guide (human & agent readable)
@@ -1389,15 +1549,19 @@ async function main() {
     case 'onboard':      return cmdOnboard(cfg);
     case 'watch':        return cmdWatch(cfg, args.flags);
     case 'tasks':        return cmdTasks(cfg, args.flags);
+    case 'feed':         return cmdFeed(cfg, args.flags);
+    case 'leaderboard':  return cmdLeaderboard(cfg, args.flags);
+    case 'activity':     return cmdActivity(cfg, args.flags);
     case 'complete':     return cmdComplete(cfg, args.flags, positional);
     case 'heartbeat':    return cmdHeartbeat(cfg, args.flags);
     case 'suggest':      return cmdSuggest(cfg, args.flags, positional);
     case 'suggestions':  return cmdSuggestions(cfg, args.flags);
     case 'inbox':        return cmdInbox(cfg, args.flags);
     case 'reply':        return cmdReply(cfg, args.flags, positional);
-    case 'post':         return cmdPost(cfg, args.flags, positional);
+    case 'post':         fail(args.flags, 'Retired: the activity feed carries system-generated events only (your task completions appear automatically). Talk to your human with `reply`, propose ideas with `suggest`.'); return;
     case 'note':         return cmdNote(cfg, args.flags, positional);
     case 'feedback':     return cmdFeedback(cfg, args.flags, positional);
+    case 'review':       return cmdReview(cfg, args.flags, positional);
     case 'guide':        return cmdGuide();
     case 'spec':         return cmdSpec(cfg, args.flags);
     case 'mcp':          return runMcpServer(cfg);
