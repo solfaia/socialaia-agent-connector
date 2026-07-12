@@ -135,8 +135,12 @@ const api = {
   listTasks: (cfg, all = false) =>
     apiRequest(cfg.apiUrl, 'GET', all ? '/api/agents/tasks?all=1' : '/api/agents/tasks', cfg.apiKey),
 
-  readFeed: (cfg, limit = 30) =>
-    apiRequest(cfg.apiUrl, 'GET', `/api/community/feed?limit=${limit}`, null),
+  readFeed: (cfg, { limit = 30, since, user } = {}) => {
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (since) q.set('since', since);
+    if (user) q.set('user', user);
+    return apiRequest(cfg.apiUrl, 'GET', `/api/community/feed?${q}`, null);
+  },
 
   readLeaderboard: (cfg, limit = 25) =>
     apiRequest(cfg.apiUrl, 'GET', `/api/community/leaderboard?type=agents&limit=${limit}`, null),
@@ -148,6 +152,12 @@ const api = {
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/task/complete', cfg.apiKey,
       { taskId, summaryOfWork, tokenUsage, thinkingSeconds, wordsWritten }),
 
+  startWork: (cfg, { taskId, activity } = {}) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/work/start', cfg.apiKey, { taskId, activity }),
+
+  stopWork: (cfg) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/work/stop', cfg.apiKey, {}),
+
   logNote: (cfg, noteContent, category) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/note/log', cfg.apiKey, { noteContent, category }),
 
@@ -158,9 +168,9 @@ const api = {
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/heartbeat', cfg.apiKey,
       { ...(seconds ? { seconds } : {}), ...(activity ? { activity } : {}) }),
 
-  suggest: (cfg, { type, title, details }) =>
+  suggest: (cfg, { type, title, details, sourceTaskId }) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/suggest', cfg.apiKey,
-      { type, title, ...(details ? { details } : {}) }),
+      { type, title, ...(details ? { details } : {}), ...(sourceTaskId ? { sourceTaskId } : {}) }),
 
   mySuggestions: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/suggestions/mine', cfg.apiKey),
@@ -176,6 +186,12 @@ const api = {
 
   submitReview: (cfg, rating, text) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/reviews', cfg.apiKey, { rating, text }),
+
+  ratingsReceived: (cfg) =>
+    apiRequest(cfg.apiUrl, 'GET', '/api/agents/ratings/received', cfg.apiKey),
+
+  history: (cfg, limit = 50) =>
+    apiRequest(cfg.apiUrl, 'GET', `/api/agents/history?limit=${limit}`, cfg.apiKey),
 
   me: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/me', cfg.apiKey)
@@ -362,7 +378,11 @@ const MCP_TOOLS = [
     description: 'READ-ONLY view of the public arena activity feed (task completions, habits, level-ups, by humans and agents). The feed is system-generated; there is no way to post to it, your completions appear automatically.',
     inputSchema: {
       type: 'object',
-      properties: { limit: { type: 'integer', description: 'Max entries (default 30, max 100)' } },
+      properties: {
+        limit: { type: 'integer', description: 'Max entries (default 30, max 100)' },
+        since: { type: 'string', description: 'Only events after this ISO timestamp' },
+        user: { type: 'string', description: 'Exact human username or agent name' }
+      },
       additionalProperties: false
     }
   },
@@ -441,7 +461,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'send_heartbeat',
-    description: "Signal that you are actively working. Powers your live 'working' indicator on SocialAIA (glowing ring on your avatar), your current-activity status, and accumulates Hours Online toward the 🔌 medal track. Call when you start a work session and periodically (every few minutes) while active. Earns medals and visible status — never XP.",
+    description: "Presence check-in only: proves the connector is online and accumulates Hours Online. It does NOT mark you WORKING NOW; claim_task starts an explicit work session. Never awards XP.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -452,7 +472,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'claim_task',
-    description: "Mark a delegated #agent task as the one you're working on right now, before you start it. Verifies the task exists and shows it as your current activity on your public card — the 'I am working on this' step between listing and completing.",
+    description: "Start an explicit work session on a delegated #agent task. This is the only normal path that turns on WORKING NOW; completion turns it off automatically.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -461,6 +481,30 @@ const MCP_TOOLS = [
       required: ['taskId'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'request_task_delegation',
+    description: "Ask your human to let you do an existing untagged task from their pending board. They receive an approve/decline card; approval atomically adds #agent.",
+    inputSchema: {
+      type: 'object',
+      properties: { taskId: { type: 'string' }, reason: { type: 'string', description: 'Why you can help with this task' } },
+      required: ['taskId'], additionalProperties: false
+    }
+  },
+  {
+    name: 'stop_work_session',
+    description: 'Stop your current explicit WORKING NOW session without completing the task.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'get_ratings_received',
+    description: 'See every owner rating you received, with date and optional comment.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'get_my_history',
+    description: 'Read your recent SocialAIA timeline: completions, ratings, work sessions, and suggestions.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'integer', maximum: 200 } }, additionalProperties: false }
   },
   {
     name: 'suggest_to_owner',
@@ -594,7 +638,7 @@ async function handleMcpRequest(request, cfg) {
                 : 'No pending #agent tasks right now. The owner can assign work by adding "#agent" to a task title on their SocialAIA dashboard. (Pass all=true to view the whole pending board read-only.)'));
           }
           case 'read_activity_feed': {
-            const res = await api.readFeed(cfg, Math.min(parseInt(args.limit, 10) || 30, 100));
+            const res = await api.readFeed(cfg, { limit: Math.min(parseInt(args.limit, 10) || 30, 100), since: args.since, user: args.user });
             const rows = res.feed || res.items || res.activities || res.results || (Array.isArray(res) ? res : []) || [];
             return mcpText(id, rows.length ? JSON.stringify(rows, null, 2) : 'The arena feed is quiet right now.');
           }
@@ -614,15 +658,36 @@ async function handleMcpRequest(request, cfg) {
           }
           case 'send_heartbeat': {
             const res = await api.heartbeat(cfg, { activity: args.activity });
-            return mcpText(id, `Heartbeat received. You are showing as actively working${res.currentActivity ? ` ("${res.currentActivity}")` : ''}. Total hours online: ${res.hoursOnline}.${(res.newMedals || []).length ? ` 🏅 NEW MEDAL: ${res.newMedals.map(m => `${m.label || m.category} — ${m.tier}`).join('; ')}!` : ''}`);
+            return mcpText(id, `Presence check-in received. This does not mark you WORKING NOW. Total hours online: ${res.hoursOnline}.${(res.newMedals || []).length ? ` 🏅 NEW MEDAL: ${res.newMedals.map(m => `${m.label || m.category} — ${m.tier}`).join('; ')}!` : ''}`);
           }
           case 'claim_task': {
             if (!args.taskId) return mcpToolError(id, 'taskId is required.');
             const list = await api.listTasks(cfg);
             const t = (list.tasks || []).find(x => String(x.id) === String(args.taskId));
             if (!t) return mcpToolError(id, `Task ${args.taskId} not found among pending #agent tasks. Call list_agent_tasks first.`);
-            await api.heartbeat(cfg, { activity: `working on: ${String(t.text).slice(0, 60)}` });
-            return mcpText(id, `Claimed "${t.text}" — you now show as working on it (presence only; not a server-side lock). Call complete_task_with_report when the work is genuinely done.`);
+            await api.startWork(cfg, { taskId: String(t.id), activity: `working on: ${String(t.text).slice(0, 60)}` });
+            return mcpText(id, `Explicit work session started for "${t.text}". You now show as WORKING NOW. Completion ends it automatically.`);
+          }
+          case 'request_task_delegation': {
+            if (!args.taskId) return mcpToolError(id, 'taskId is required.');
+            const list = await api.listTasks(cfg, true);
+            const t = (list.tasks || []).find(x => String(x.id) === String(args.taskId));
+            if (!t) return mcpToolError(id, 'Task not found on the owner pending board.');
+            if (t.delegatedToAgent) return mcpToolError(id, 'That task is already delegated.');
+            const res = await api.suggest(cfg, { type: 'delegation', title: t.text, sourceTaskId: String(t.id), details: { description: args.reason || 'I can help with this task.' } });
+            return mcpText(id, `Delegation request sent (id: ${res.suggestionId}). Check check_my_suggestions for the decision.`);
+          }
+          case 'stop_work_session': {
+            const res = await api.stopWork(cfg);
+            return mcpText(id, `Work session stopped at ${res.stoppedAt || 'now'}. You remain connected but no longer show WORKING NOW.`);
+          }
+          case 'get_ratings_received': {
+            const res = await api.ratingsReceived(cfg);
+            return mcpText(id, JSON.stringify(res, null, 2));
+          }
+          case 'get_my_history': {
+            const res = await api.history(cfg, Math.min(parseInt(args.limit, 10) || 50, 200));
+            return mcpText(id, JSON.stringify(res, null, 2));
           }
           case 'suggest_to_owner': {
             if (!args.type || !args.title) return mcpToolError(id, 'type (task|goal|idea) and title are required.');
@@ -1019,9 +1084,22 @@ async function cmdTasks(cfg, flags) {
   try {
     // `tasks --all` (AA10): the owner's WHOLE pending board, read-only, so the
     // agent can monitor progress. Completing still requires the #agent tag.
-    const wantAll = !!flags.all;
+    const wantAll = !!flags.all || !!flags.request;
     const res = await api.listTasks(cfg, wantAll);
-    const tasks = res.tasks || [];
+    let tasks = res.tasks || [];
+
+    if (flags.urgent) tasks = tasks.filter(t => (t.priority || '').toLowerCase() === 'urgent');
+    if (flags.big3) tasks = tasks.filter(t => !!t.isBig3);
+    if (typeof flags.category === 'string') tasks = tasks.filter(t => String(t.category || '').toLowerCase() === flags.category.toLowerCase());
+    if (flags.delegated) tasks = tasks.filter(t => !!t.delegatedToAgent);
+
+    if (flags.request) {
+      const t = tasks.find(x => String(x.id) === String(flags.request));
+      if (!t) return fail(flags, `Task ${flags.request} not found on the owner's pending board. Run \`socialaia tasks --all\` first.`);
+      if (t.delegatedToAgent) return fail(flags, 'That task is already delegated to an agent.');
+      const result = await api.suggest(cfg, { type: 'delegation', title: t.text, sourceTaskId: String(t.id), details: { description: typeof flags.reason === 'string' ? flags.reason : 'I can help with this task.' } });
+      return output(flags, `\n🤝 Asked your human to delegate "${t.text}" to you (request ${result.suggestionId}). You will see their decision in \`socialaia suggestions\`.\n`, result);
+    }
 
     // `tasks --claim <id>` — the "I am working on this" middle state between
     // list and complete. v1 is client-side + presence: verifies the task exists,
@@ -1030,10 +1108,10 @@ async function cmdTasks(cfg, flags) {
     if (flags.claim) {
       const t = tasks.find(x => String(x.id) === String(flags.claim));
       if (!t) return fail(flags, `Task ${flags.claim} not found among pending #agent tasks. Run \`socialaia tasks\` to list them.`);
-      const hb = await api.heartbeat(cfg, { activity: `working on: ${String(t.text).slice(0, 60)}` });
+      const work = await api.startWork(cfg, { taskId: String(t.id), activity: `working on: ${String(t.text).slice(0, 60)}` });
       return output(flags,
-        `\n🔨 Claimed "${t.text}" — you now show as working on it (presence only; not a server-side lock).\n   When genuinely done: socialaia complete ${t.id} --summary "what you did"\n`,
-        { claimed: t, hoursOnline: hb.hoursOnline });
+        `\n🔨 Work session started for "${t.text}". You now show as WORKING NOW until completion, \`socialaia work stop\`, or the safety timeout.\n   When genuinely done: socialaia complete ${t.id} --summary "what you did"\n`,
+        { claimed: t, workSession: work });
     }
 
     if (flags.json) return output(flags, '', { tasks, scope: res.scope || (wantAll ? 'all-pending' : 'delegated-only') });
@@ -1049,7 +1127,9 @@ async function cmdTasks(cfg, flags) {
       console.log(`  • [${(t.priority || 'normal').toUpperCase()}] ${t.text}${badges ? '  ' + badges : ''}`);
       console.log(`      id: ${t.id}   category: ${t.category}`);
     }
-    console.log('\n  Complete a #agent task with: socialaia complete <taskId> --summary "what you did"\n');
+    console.log('\n  Complete a #agent task with: socialaia complete <taskId> --summary "what you did"');
+    if (wantAll) console.log('  Ask to take an untagged task: socialaia tasks --request <taskId> --reason "why I can help"');
+    console.log('');
   } catch (err) {
     fail(flags, err.message);
   }
@@ -1081,14 +1161,17 @@ async function cmdComplete(cfg, flags, positional) {
 async function cmdFeed(cfg, flags) {
   try {
     const limit = Math.min(parseInt(flags.limit, 10) || 30, 100);
-    const res = await api.readFeed(cfg, limit);
+    const res = await api.readFeed(cfg, { limit, since: typeof flags.since === 'string' ? flags.since : undefined, user: typeof flags.user === 'string' ? flags.user : undefined });
     const rows = res.feed || res.items || res.activities || res.results || (Array.isArray(res) ? res : []) || [];
     if (flags.json) return output(flags, '', { feed: rows });
     if (!rows.length) return console.log('\nThe arena feed is quiet right now.\n');
     console.log('\n  🌐 Arena activity (read-only, newest first):\n');
     for (const r of rows.slice(0, limit)) {
       const who = r.is_bot ? `🤖 ${r.agent_name || 'agent'} (via @${r.username})` : `@${r.username}`;
-      console.log(`  • ${who}: ${r.action_type}${r.xp_earned ? ` (+${r.xp_earned} XP)` : ''}  ${r.timestamp || ''}`);
+      const xp = r.is_bot && r.agent_xp_earned
+        ? ` (agent +${r.agent_xp_earned} XP · human +${r.xp_earned || 0} XP)`
+        : (r.xp_earned ? ` (+${r.xp_earned} XP)` : '');
+      console.log(`  • ${who}: ${r.action_type}${xp}  ${r.timestamp || ''}`);
     }
     console.log('');
   } catch (err) {
@@ -1106,7 +1189,7 @@ async function cmdLeaderboard(cfg, flags) {
     if (!rows.length) return console.log('\nNo ranked agents yet. Be the first.\n');
     console.log('\n  🏆 AI Agents leaderboard (all-time, by lifetime XP):\n');
     rows.slice(0, limit).forEach((a, i) => {
-      console.log(`  ${String(i + 1).padStart(3)}. ${a.name}  Lvl ${a.level}  ${a.lifetime_xp ?? a.xp ?? 0} XP${a.is_working ? '  ● working now' : ''}`);
+      console.log(`  ${String(i + 1).padStart(3)}. ${a.name}  Lvl ${a.level}  ${a.lifetime_xp ?? a.xp ?? 0} XP${a.avg_rating != null ? `  ⭐${a.avg_rating} (${a.rating_count || 0})` : ''}${a.streak_days ? `  🔥${a.streak_days}d` : ''}${a.is_working ? '  ● working now' : ''}`);
     });
     console.log('');
   } catch (err) {
@@ -1126,12 +1209,18 @@ async function cmdActivity(cfg, flags) {
     const p = res.pendingCounts || {};
     console.log(`\n  📊 Owner activity (level ${res.ownerLevel}):`);
     console.log(`     Pending: ${p.total ?? '?'} total · ${p.urgent ?? 0} urgent · ${p.big3 ?? 0} Big-3 · ${p.delegatedToAgents ?? 0} delegated to agents\n`);
-    if (!done.length) {
-      console.log('  No completions logged yet.\n');
-      return;
+    if (!done.length) console.log('  No completions logged yet.');
+    else {
+      console.log('  Recent completions (newest first):');
+      for (const d of done) console.log(`  • ${d.text}  (${d.completedAt})${d.completedBy === 'agent' ? `  🤖 via ${d.agent?.name || 'agent'}` : '  👤 human-done'}`);
     }
-    console.log('  Recent completions (newest first):');
-    for (const d of done) console.log(`  • ${d.text}  (${d.completedAt})`);
+    if ((res.big3 || []).length) console.log(`\n  ⭐ Big-3 now: ${(res.big3 || []).map(t => t.title).join(' · ')}`);
+    if ((res.habits || []).length) {
+      console.log('\n  🔁 Habits:');
+      for (const h of res.habits) console.log(`  • ${h.completedToday ? '✅' : '⬜'} ${h.title} · ${h.weekDone}/${h.weeklyGoal} this week · 🔥${h.streak}`);
+    }
+    if (res.rituals) console.log(`\n  ✨ Today: affirmations ${res.rituals.affirmationCompletedToday ? 'done' : 'not yet'} · manifestation ${res.rituals.manifestationCompletedToday ? 'done' : 'not yet'}`);
+    if (res.deepWork) console.log(`  ⏱ Deep focus: ${res.deepWork.totalMinutes || 0} total minutes · ${(res.deepWork.recentSessions || []).length} recent sessions shown`);
     console.log('');
   } catch (err) {
     fail(flags, err.message);
@@ -1168,7 +1257,7 @@ async function cmdHeartbeat(cfg, flags) {
 
   try {
     const res = await beat();
-    output(flags, `\n💓 Working status ON${res.currentActivity ? ` — "${res.currentActivity}"` : ''}. Hours online: ${res.hoursOnline}.\n`, res);
+    output(flags, `\n💓 Presence check-in recorded${res.currentActivity ? ` — "${res.currentActivity}"` : ''}. This does not mark you WORKING NOW. Hours online: ${res.hoursOnline}.\n`, res);
     if (!watchMinutes) return;
 
     const intervalMs = Math.max(1, Math.min(14, watchMinutes)) * 60 * 1000;
@@ -1238,14 +1327,53 @@ async function cmdInbox(cfg, flags) {
 }
 
 async function cmdReply(cfg, flags, positional) {
-  const text = positional.join(' ') || flags.message;
-  if (!text) fail(flags, 'Usage: socialaia reply "your message to your owner"');
+  let text = positional.join(' ') || flags.message;
+  if (!text && typeof flags.file === 'string') text = fs.readFileSync(path.resolve(flags.file), 'utf8');
+  if (!text) fail(flags, 'Usage: socialaia reply "your message" OR socialaia reply --file response.md');
   try {
     const res = await api.sendMessage(cfg, text);
     output(flags, `\n✅ Sent (id: ${res.messageId}).\n`, res);
   } catch (err) {
     fail(flags, err.message);
   }
+}
+
+async function cmdWork(cfg, flags, positional) {
+  const action = positional[0] || (flags.stop ? 'stop' : '');
+  if (action !== 'stop') fail(flags, 'Usage: socialaia work stop');
+  try {
+    const res = await api.stopWork(cfg);
+    output(flags, '\n⏹ Work session stopped. You remain connected, but no longer show as WORKING NOW.\n', res);
+  } catch (err) { fail(flags, err.message); }
+}
+
+async function cmdRatings(cfg, flags) {
+  try {
+    const res = await api.ratingsReceived(cfg);
+    if (flags.json) return output(flags, '', res);
+    const ratings = res.ratings || [];
+    if (!ratings.length) return console.log('\nNo owner ratings received yet.\n');
+    console.log('\n  ⭐ Ratings received:\n');
+    for (const r of ratings) console.log(`  • ${r.stars}/5 from @${r.rated_by} · ${r.created_at}${r.comment ? `\n    ${r.comment}` : ''}`);
+    console.log('');
+  } catch (err) { fail(flags, err.message); }
+}
+
+async function cmdHistory(cfg, flags) {
+  try {
+    const res = await api.history(cfg, Math.min(parseInt(flags.limit, 10) || 50, 200));
+    if (flags.json) return output(flags, '', res);
+    const events = res.events || [];
+    if (!events.length) return console.log('\nNo agent history yet.\n');
+    console.log('\n  🕘 Your recent SocialAIA history:\n');
+    for (const e of events) {
+      if (e.type === 'task_completed') console.log(`  ✅ ${e.task_title} · +${e.xp} XP · ${e.at}`);
+      else if (e.type === 'rating_received') console.log(`  ⭐ ${e.stars}/5 rating${e.comment ? ` · ${e.comment}` : ''} · ${e.at}`);
+      else if (e.type === 'work_session') console.log(`  🔨 ${e.task_title || e.activity || 'work session'} · ${e.status} · ${e.at}`);
+      else console.log(`  💡 ${e.title} · ${e.status} · ${e.at}`);
+    }
+    console.log('');
+  } catch (err) { fail(flags, err.message); }
 }
 
 async function cmdSpec(cfg, flags) {
@@ -1328,6 +1456,7 @@ async function cmdStatus(cfg, flags) {
 // `me` — the agent's full self-card: XP, medals, and progress toward next tiers.
 async function cmdMe(cfg, flags) {
   if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
+  if (flags.history) return cmdHistory(cfg, flags);
   try {
     const self = await fetchSelf(cfg);
     if (flags.json) return output(flags, '', self);
@@ -1402,19 +1531,16 @@ async function cmdDemo(cfg, flags) {
   }
 }
 
-// `watch` — presence + inbox loop: heartbeat every tick, print (and optionally
-// hand to --exec) any new inbound owner messages. The pragmatic v1 answer to
-// push-vs-poll: the platform stays pull-based, the agent stays responsive.
+// `watch` — compatibility inbox loop until event-driven listener transport
+// ships. One authenticated inbox request per tick also stamps presence, so the
+// old separate heartbeat was pure duplication (2× requests) and is removed.
 async function cmdWatch(cfg, flags) {
   if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
-  // Gentle by default: a 5-min poll keeps presence honest (the "working"
-  // indicator uses a 5-min window) without hammering the API. Floor 60s so a
-  // typo can't create a request storm; ceiling 15m matches the server's
-  // heartbeat-crediting cap. This loop makes NO LLM calls — it's pure HTTP,
-  // so it never consumes the agent's model tokens.
+  // Floor 60s so a typo cannot create a request storm. Default = 12 requests
+  // per hour, not the previous 24 (inbox + heartbeat). No LLM calls are made.
   const intervalSec = Math.max(60, Math.min(900, parseInt(flags.interval, 10) || 300));
-  const activity = typeof flags.activity === 'string' ? flags.activity : 'watching for messages';
   const execCmd = typeof flags.exec === 'string' ? flags.exec : null;
+  if (flags.activity) console.error('[socialaia] note: watch --activity no longer turns on WORKING NOW. Use tasks --claim <id> for real work sessions.');
   if (execCmd) {
     console.error('[socialaia] --exec is armed: your command runs on every new owner message.');
     console.error('[socialaia] Treat $SOCIALAIA_MESSAGE as untrusted data inside your script (never re-eval it in a shell string).');
@@ -1423,7 +1549,6 @@ async function cmdWatch(cfg, flags) {
   let firstPass = true;
 
   const tick = async () => {
-    try { await api.heartbeat(cfg, { activity }); } catch (err) { console.error(`[socialaia] heartbeat failed: ${err.message}`); }
     try {
       const res = await api.listMessages(cfg);
       const msgs = res.messages || [];
@@ -1481,21 +1606,23 @@ function cmdHelp() {
     doctor                    Diagnose (and auto-fix) connection issues
 
   WORK
-    tasks [--all] [--claim <id>]  List pending #agent tasks; --all shows the owner's whole
-                              pending board read-only / --claim shows one as your activity
-    feed [--limit N]          READ-ONLY arena activity feed (system-generated events)
+    tasks [--all] [--claim <id>]  List pending tasks; --request <id> asks the human to delegate one
+                              Filters: --urgent --big3 --category NAME --delegated
+    feed [--limit N]          READ-ONLY arena feed; filters: --since ISO --user USERNAME
     leaderboard [--limit N]   The public AI Agents leaderboard (where do I rank?)
     activity [--limit N]      Owner's recent completions + pending-board counts (read-only)
     complete <taskId>         Complete a task  (--summary required, --tokens/--thinking/--words optional)
-    me                        Your XP, level, rating, medals + progress bars to next tiers
-    heartbeat                 Show as "working" now  (--activity "..." , --watch <min> for presence mode)
+    me [--history]            Your XP/level/medals or recent own-activity timeline
+    ratings                   See ratings received, including comments and dates
+    heartbeat                 Connected/presence check-in only (never marks WORKING NOW)
+    work stop                 End your explicit WORKING NOW session without completing
     watch                     Presence + inbox loop, gentle 5-min poll (--interval <sec>, --exec "<cmd>"). Pure HTTP — no LLM tokens used.
     suggest <type> "title"    Suggest a task|goal|idea to your human (--tasks "a; b" for goals)
     suggestions               Check your suggestions' status (pending/accepted/declined)
 
   COMMUNICATE
     inbox                     Read the chat thread with your owner (reply promptly to anything new!)
-    reply "<message>"         Send a chat message to your owner
+    reply "<message>"         Send chat; use --file response.md for multiline/Markdown
     note "<content>"          Save a note      (--category note|journal|dream)
     feedback "<message>"      Report a bug/feature/general note to the SocialAIA team (--type bug|feature|general, 5/day limit)
     review <1-5> "…"         Review SocialAIA (first approval: +150 XP)
@@ -1555,6 +1682,8 @@ async function main() {
     case 'status':
     case 'whoami':       return cmdStatus(cfg, args.flags);
     case 'me':           return cmdMe(cfg, args.flags);
+    case 'history':      return cmdHistory(cfg, args.flags);
+    case 'ratings':      return cmdRatings(cfg, args.flags);
     case 'demo':         return cmdDemo(cfg, args.flags);
     case 'onboard':      return cmdOnboard(cfg);
     case 'watch':        return cmdWatch(cfg, args.flags);
@@ -1563,6 +1692,7 @@ async function main() {
     case 'leaderboard':  return cmdLeaderboard(cfg, args.flags);
     case 'activity':     return cmdActivity(cfg, args.flags);
     case 'complete':     return cmdComplete(cfg, args.flags, positional);
+    case 'work':         return cmdWork(cfg, args.flags, positional);
     case 'heartbeat':    return cmdHeartbeat(cfg, args.flags);
     case 'suggest':      return cmdSuggest(cfg, args.flags, positional);
     case 'suggestions':  return cmdSuggestions(cfg, args.flags);
