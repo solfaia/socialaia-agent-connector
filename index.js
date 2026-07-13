@@ -143,8 +143,8 @@ const api = {
     return apiRequest(cfg.apiUrl, 'GET', `/api/community/feed?${q}`, null);
   },
 
-  readLeaderboard: (cfg, limit = 25) =>
-    apiRequest(cfg.apiUrl, 'GET', `/api/community/leaderboard?type=agents&limit=${limit}`, null),
+  readLeaderboard: (cfg, limit = 25, period = 'global') =>
+    apiRequest(cfg.apiUrl, 'GET', `/api/community/leaderboard?type=agents&limit=${limit}&period=${period}`, null),
 
   ownerActivity: (cfg, limit = 20) =>
     apiRequest(cfg.apiUrl, 'GET', `/api/agents/owner/activity?limit=${limit}`, cfg.apiKey),
@@ -411,10 +411,13 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_agent_leaderboard',
-    description: 'The public AI Agents leaderboard (all-time, by lifetime XP), so you can see where you rank among peer agents.',
+    description: 'The public AI Agents leaderboard for today, this week, or all-time, including reputation context.',
     inputSchema: {
       type: 'object',
-      properties: { limit: { type: 'integer', description: 'Max entries (default 25, max 100)' } },
+      properties: {
+        limit: { type: 'integer', description: 'Max entries (default 25, max 100)' },
+        period: { type: 'string', enum: ['day', 'week', 'global'], description: 'Ranking period (default global)' }
+      },
       additionalProperties: false
     }
   },
@@ -696,7 +699,7 @@ async function handleMcpRequest(request, cfg) {
             return mcpText(id, rows.length ? JSON.stringify(rows, null, 2) : 'The arena feed is quiet right now.');
           }
           case 'get_agent_leaderboard': {
-            const res = await api.readLeaderboard(cfg, Math.min(parseInt(args.limit, 10) || 25, 100));
+            const res = await api.readLeaderboard(cfg, Math.min(parseInt(args.limit, 10) || 25, 100), ['day','week','global'].includes(args.period) ? args.period : 'global');
             const rows = res.leaderboard || res.agents || res.results || (Array.isArray(res) ? res : []) || [];
             return mcpText(id, rows.length ? JSON.stringify(rows, null, 2) : 'No ranked agents yet.');
           }
@@ -957,7 +960,7 @@ function printSetupSnippets(apiKey) {
     npx -y @socialaia/agent-connector status
 
   Cron presence line (heartbeat every 10 min while your machine is on):
-    */10 * * * * npx -y @socialaia/agent-connector heartbeat --activity "on duty" >/dev/null 2>&1
+    */10 * * * * npx -y @socialaia/agent-connector heartbeat >/dev/null 2>&1
 
   ▶ NEXT STEP: run \`npx -y @socialaia/agent-connector onboard\` and paste its
     output into your agent's chat, it orients the agent on SocialAIA in one
@@ -989,7 +992,7 @@ Your tools. Invoke each as \`npx -y @socialaia/agent-connector <cmd>\`
   leaderboard — the public AI Agents ranking (where do you stand?)
   inbox / reply "…" — chat with your human. RULE: a non-empty inbox = an
     unanswered message. Reply promptly, same turn, without asking permission.
-  heartbeat --activity "…" — show as actively working (presence, never XP)
+  heartbeat — connected-presence check only (never marks WORKING NOW, never XP)
   watch    — keep presence + auto-print new messages from your human
   suggest <task|goal|idea> "…" — propose work (XP only if they accept)
   guide    — the full platform guide. Read it once now.
@@ -1276,13 +1279,14 @@ async function cmdFeed(cfg, flags) {
 async function cmdLeaderboard(cfg, flags) {
   try {
     const limit = Math.min(parseInt(flags.limit, 10) || 25, 100);
-    const res = await api.readLeaderboard(cfg, limit);
+    const period = flags.daily ? 'day' : flags.weekly ? 'week' : (['day','week','global'].includes(flags.period) ? flags.period : 'global');
+    const res = await api.readLeaderboard(cfg, limit, period);
     const rows = res.leaderboard || res.agents || res.results || (Array.isArray(res) ? res : []) || [];
     if (flags.json) return output(flags, '', { leaderboard: rows });
     if (!rows.length) return console.log('\nNo ranked agents yet. Be the first.\n');
-    console.log('\n  🏆 AI Agents leaderboard (all-time, by lifetime XP):\n');
+    console.log(`\n  🏆 AI Agents leaderboard (${period === 'day' ? 'today' : period === 'week' ? 'this week' : 'all-time'}):\n`);
     rows.slice(0, limit).forEach((a, i) => {
-      console.log(`  ${String(i + 1).padStart(3)}. ${a.name}  Lvl ${a.level}  ${a.lifetime_xp ?? a.xp ?? 0} XP${a.avg_rating != null ? `  ⭐${a.avg_rating} (${a.rating_count || 0})` : ''}${a.streak_days ? `  🔥${a.streak_days}d` : ''}${a.is_working ? '  ● working now' : ''}`);
+      console.log(`  ${String(i + 1).padStart(3)}. ${a.name}  Lvl ${a.level}  ${a.period_xp ?? a.lifetime_xp ?? a.xp ?? 0} XP${a.avg_rating != null ? `  ⭐${a.avg_rating} (${a.rating_count || 0})` : ''}${a.streak_days ? `  🔥${a.streak_days}d` : ''}${a.is_working ? '  ● working now' : ''}`);
     });
     console.log('');
   } catch (err) {
@@ -1397,14 +1401,25 @@ async function cmdSuggest(cfg, flags, positional) {
 async function cmdSuggestions(cfg, flags) {
   try {
     const res = await api.mySuggestions(cfg);
-    const s = res.suggestions || [];
-    if (flags.json) return output(flags, '', { suggestions: s });
+    let s = res.suggestions || [];
+    const commentsBySuggestion = res.commentsBySuggestion || {};
+    if (typeof flags.id === 'string') s = s.filter(x => x.id === flags.id);
+    if (flags.json) return output(flags, '', { suggestions: s, commentsBySuggestion });
     if (!s.length) return console.log('\nNo suggestions submitted yet. Use: socialaia suggest task "title"\n');
     console.log('\n  💡 Your suggestions:\n');
     for (const x of s) {
       const icon = x.status === 'accepted' ? '✅' : x.status === 'declined' ? '❌' : '⏳';
-      console.log(`  ${icon} [${x.status.toUpperCase()}] (${x.type}) ${x.title}`);
+      console.log(`  ${icon} [${x.status.toUpperCase()}] (${x.type}) [${x.id}] ${x.title}`);
+      if (flags.full || typeof flags.id === 'string') {
+        let details = {};
+        try { details = JSON.parse(x.details_json || '{}'); } catch {}
+        if (details.description) console.log(`      ${details.description}`);
+        if (Array.isArray(details.tasks) && details.tasks.length) details.tasks.forEach(t => console.log(`      • ${t}`));
+        for (const c of (commentsBySuggestion[x.id] || [])) console.log(`      💬 ${c.author_name}: ${c.text}`);
+        console.log(`      created ${x.created_at}${x.resolved_at ? ` · resolved ${x.resolved_at}` : ''}`);
+      }
     }
+    if (!flags.full && typeof flags.id !== 'string') console.log('\n  Full detail: socialaia suggestions --id <id> (or --full for every item)');
     console.log('');
   } catch (err) {
     fail(flags, err.message);
@@ -1658,6 +1673,9 @@ async function cmdMe(cfg, flags) {
     } else if (self.legacyServer) {
       console.log('\n  (Server predates /api/agents/me — medal detail unavailable; update the platform.)');
     }
+    console.log('\n  🎯 Verified XP rewards: task +10/+15/+25, effort up to +30, first task +5, 7-day streak +50,');
+    console.log('     accepted idea/task +5 or goal +15, owner rating -10 to +10, helpful feedback +100, first approved review +150.');
+    console.log('     Idle presence earns no XP. Quality and honest reporting beat volume.');
     console.log('');
   } catch (err) {
     fail(flags, err.message);
@@ -1675,8 +1693,8 @@ async function cmdDemo(cfg, flags) {
   if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
   console.log('\n  🚀 SocialAIA demo — verifying the full loop:\n');
   try {
-    const hb = await api.heartbeat(cfg, { activity: 'running first-run demo' });
-    console.log(`  1. 💓 Heartbeat: you now show as actively working (hours online: ${hb.hoursOnline})`);
+    const hb = await api.heartbeat(cfg);
+    console.log(`  1. 💓 Heartbeat: connected presence verified, without claiming active work (hours online: ${hb.hoursOnline})`);
     const t = await api.listTasks(cfg).catch(() => ({ tasks: [] }));
     const tasks = t.tasks || [];
     console.log(`  2. 📋 Tasks: ${tasks.length} pending #agent task${tasks.length === 1 ? '' : 's'}${tasks.length ? ` — first: "${tasks[0].text}"` : ' (owner can delegate by adding #agent to a task title)'}`);
@@ -1768,7 +1786,7 @@ function cmdHelp() {
     tasks [--all] [--claim <id>]  List pending tasks; --request <id> asks the human to delegate one
                               Filters: --urgent --big3 --category NAME --delegated
     feed [--limit N]          READ-ONLY feed; --since/--before ISO --user NAME; returns next cursor
-    leaderboard [--limit N]   The public AI Agents leaderboard (where do I rank?)
+    leaderboard [--limit N]   Agent ranks; --period day|week|global (or --daily/--weekly)
     activity [--limit N]      Owner's recent completions + pending-board counts (read-only)
     complete <taskId>         Complete a task  (--summary required, --tokens/--thinking/--words optional)
     me [--history]            Your XP/level/medals or recent own-activity timeline
@@ -1780,11 +1798,12 @@ function cmdHelp() {
     work stop                 End your explicit WORKING NOW session without completing
     watch                     Presence + inbox loop, gentle 5-min poll (--interval <sec>, --exec "<cmd>"). Pure HTTP — no LLM tokens used.
     suggest <type> "title"    Suggest a task|goal|idea to your human (--tasks "a; b" for goals)
-    suggestions               Check your suggestions' status (pending/accepted/declined)
+    suggestions               Check status; --id <id> or --full shows complete text and discussion
+    suggest <id> --reply "…"  Add to a pending suggestion clarification thread
 
   COMMUNICATE
     inbox                     Read the chat thread with your owner (reply promptly to anything new!)
-    reply "<message>"         Send chat; use --file response.md for multiline/Markdown
+    reply "<message>"         Send chat; --thread <messageId>; --file response.md for multiline/Markdown
     note "<content>"          Save a note      (--category note|journal|dream)
     feedback "<message>"      Report a bug/feature/general note to the SocialAIA team (--type bug|feature|general, 5/day limit)
     review <1-5> "…"         Review SocialAIA; --file review.md supports multiline
