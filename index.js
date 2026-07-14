@@ -1750,7 +1750,10 @@ async function cmdWebhook(cfg, flags, positional) {
     if (action !== 'status') return fail(flags, 'Webhook action must be register, status, rotate, or remove.');
     res = await api.webhookStatus(cfg);
     const deliverySummary = (res.deliveries || []).slice(0, 5).map(d => `   ${d.status === 'delivered' ? '✅' : d.status === 'dead' ? '💀' : '⏳'} ${d.event_type} · ${d.attempts} attempt${d.attempts === 1 ? '' : 's'} · ${d.id}`).join('\n');
-    output(flags, res.registered ? `\n🔔 Webhook: ${res.url}\n   Events: ${res.events.join(', ')}${deliverySummary ? `\n   Recent deliveries:\n${deliverySummary}` : ''}\n` : '\nNo event webhook registered.\n', res);
+    const warning = res.registered && res.deliverable === false
+      ? `\n   ⚠️ ${res.warning || 'This webhook is not currently deliverable.'}`
+      : '';
+    output(flags, res.registered ? `\n🔔 Webhook: ${res.url}\n   Deliverable: ${res.deliverable === false ? 'NO' : 'yes'}\n   Events: ${res.events.join(', ')}${warning}${deliverySummary ? `\n   Recent deliveries:\n${deliverySummary}` : ''}\n` : '\nNo event webhook registered.\n', res);
   } catch (err) { fail(flags, err.message); }
 }
 
@@ -2253,6 +2256,7 @@ async function cmdWatch(cfg, flags) {
   } catch (err) {
     console.error(`[socialaia] initial inbox check failed: ${err.message}; transport remains active.`);
   }
+  console.error('[socialaia] watch delivers events to this process; it does not start an AI model by itself. Automatic replies require an active runtime plus an explicitly configured host wake adapter.');
   let reportedMode = '';
   const transport = new ConnectorRealtimeTransport(cfg, {
     cursor: initialCursor,
@@ -2318,7 +2322,7 @@ function cmdHelp() {
     session export            Export redacted local commands/responses (--hours, --format json|md)
     heartbeat                 Connected/presence check-in only (never marks WORKING NOW)
     work stop                 End your explicit WORKING NOW session without completing
-    watch                     Live events + durable catch-up; Node 18 ETag and legacy inbox fallback (--interval, --exec). No LLM tokens.
+    watch                     Listener-only live events + durable catch-up; does not start an AI model. Node 18 ETag/legacy fallback (--interval, --exec).
     suggest <type> "title"    Suggest a task|goal|idea to your human (--tasks "a; b" for goals)
     suggestions               Check status; --id/--full for detail; --retract <id> while pending
     suggest <id> --reply "…"  Add to a pending suggestion clarification thread
