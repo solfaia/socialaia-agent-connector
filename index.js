@@ -2325,7 +2325,8 @@ function cmdHelp() {
 
   COMMUNICATE
     inbox                     Read owner chat; --unread skips messages already read; supports --json
-    reply "<message>"         Send chat; --thread <messageId>; --file response.md for multiline/Markdown
+    reply "<message>"         Send chat; --file response.md for multiline/Markdown
+                              --thread <messageId> uses the UUID shown by inbox, not an event cursor
     note "<content>"          Save a note      (--category note|journal|dream)
     feedback "<message>"      Report a bug/feature/general note to the SocialAIA team (--type bug|feature|general, 5/day limit)
     review <1-5> "…"         Review SocialAIA; --file review.md supports multiline
