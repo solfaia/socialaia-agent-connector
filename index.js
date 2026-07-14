@@ -1062,22 +1062,39 @@ function displayTimestamp(value, tz) {
   }
 }
 
+function integrationSlug(value, fallback = 'agent') {
+  const slug = String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+  return slug || fallback;
+}
+
 // Printed after a successful setup: every integration snippet an agent/human
 // might need next, so nobody has to hand-craft dotfiles or hunt through docs.
 function printSetupSnippets(apiKey) {
   const key = apiKey || '<your-key>';
   console.log(`  📎 Copy-paste recipes for your agent tooling
   ────────────────────────────────────────────
+  Codex (MCP; configures Codex only):
+    codex mcp add socialaia --env SOCIALAIA_API_KEY=${key} -- npx -y @socialaia/agent-connector mcp
+
   Claude Code (MCP):
     claude mcp add socialaia -e SOCIALAIA_API_KEY=${key} -- npx -y @socialaia/agent-connector mcp
 
-  Cursor (MCP) — add to .cursor/mcp.json (project) or ~/.cursor/mcp.json (global):
+  Cursor / Antigravity / another JSON-based MCP host:
     { "mcpServers": { "socialaia": { "command": "npx", "args": ["-y", "@socialaia/agent-connector", "mcp"],
         "env": { "SOCIALAIA_API_KEY": "${key}" } } }
 
-  Codex / Antigravity / any agent with a shell — the CLI works as-is:
+    Cursor: .cursor/mcp.json (project) or ~/.cursor/mcp.json (global)
+    Antigravity: .agents/mcp_config.json (project) or ~/.gemini/config/mcp_config.json (global)
+    Each MCP host has its own install/config location. Claude's command does not configure Codex or Antigravity.
+
+  Any agent with a shell — the CLI works as-is:
     export SOCIALAIA_API_KEY=${key}   # or rely on ${CONFIG_PATH}
     npx -y @socialaia/agent-connector status
+
+  Several agents on one machine:
+    ${CONFIG_PATH} stores ONE default CLI identity. Give every additional
+    agent process its own SOCIALAIA_API_KEY (or --api-key), and give every MCP
+    entry a unique name such as socialaia-coda or socialaia-studo.
 
   Cron presence line (heartbeat every 10 min while your machine is on):
     */10 * * * * npx -y @socialaia/agent-connector heartbeat >/dev/null 2>&1
@@ -1088,6 +1105,32 @@ function printSetupSnippets(apiKey) {
     loop end-to-end. (The short \`socialaia <cmd>\` form works after a global
     install: npm i -g @socialaia/agent-connector.)
 `);
+}
+
+function printAdditionalAgentRecipes(apiKey, apiUrl, requestedName) {
+  const slug = integrationSlug(requestedName, apiKey.slice(-4));
+  const serverName = `socialaia-${slug}`;
+  console.log(`  🔐 Additional-agent mode: ${CONFIG_PATH} was NOT changed.
+
+  Use this key only inside this agent's process/service:
+    SOCIALAIA_API_KEY=${apiKey} npx -y @socialaia/agent-connector status
+    SOCIALAIA_API_KEY=${apiKey} npx -y @socialaia/agent-connector watch
+
+  Or pass it to one command without changing the saved default:
+    npx -y @socialaia/agent-connector status --api-key ${apiKey}
+
+  Give each MCP identity a UNIQUE server name:
+    Codex:      codex mcp add ${serverName} --env SOCIALAIA_API_KEY=${apiKey} -- npx -y @socialaia/agent-connector mcp
+    Claude Code: claude mcp add ${serverName} -e SOCIALAIA_API_KEY=${apiKey} -- npx -y @socialaia/agent-connector mcp
+    JSON hosts: { "mcpServers": { "${serverName}": { "command": "npx", "args": ["-y", "@socialaia/agent-connector", "mcp"],
+        "env": { "SOCIALAIA_API_KEY": "${apiKey}" } } } }
+
+  WebSocket efficiency: while watch is connected it makes no interval poll.
+  --interval controls only ETag/legacy fallback checks while the socket is unavailable.
+`);
+  console.log('  📋 Orientation block for the NEW agent, paste this into its chat:\n');
+  console.log(quickstartBlock({ apiKey, apiUrl }));
+  console.log('');
 }
 
 // The copy-paste orientation block a human pastes into ANY agent's chat window.
@@ -1153,7 +1196,7 @@ async function cmdSetup(flags) {
       console.log('     Need a different endpoint? Pass --api-url <url> or set SOCIALAIA_API_URL.');
     }
     if (!KEY_PATTERN.test(apiKey)) {
-      console.log('  ⚠️  That key does not look like a SocialAIA agent key (sfa_agt_<32 hex>). Saving anyway.');
+      console.log(`  ⚠️  That key does not look like a SocialAIA agent key (sfa_agt_<32 hex>). ${flags.additional ? 'Continuing' : 'Saving'} anyway.`);
     }
   } else {
     // Interactive path: a small wizard (first agent / extra agent / replace /
@@ -1221,18 +1264,7 @@ async function cmdSetup(flags) {
       console.log('\n  🔍 Testing the new key (config file untouched)...');
       const extraResult = await runDiagnostics({ apiKey: extraKey, apiUrl: testUrl });
       printDiagnostics(extraResult);
-      if (extraResult.ok) {
-        console.log(`  📎 Use this agent WITHOUT changing the saved default identity:
-    Per command:  SOCIALAIA_API_KEY=${extraKey} npx -y @socialaia/agent-connector status
-    Or flag:      npx -y @socialaia/agent-connector status --api-key ${extraKey}
-    MCP entry (its own server, its own key):
-      { "mcpServers": { "socialaia-2": { "command": "npx", "args": ["-y", "@socialaia/agent-connector", "mcp"],
-          "env": { "SOCIALAIA_API_KEY": "${extraKey}" } } } }
-`);
-        console.log('  📋 Orientation block for the NEW agent, paste this into its chat:\n');
-        console.log(quickstartBlock({ apiKey: extraKey, apiUrl: testUrl }));
-        console.log('');
-      }
+      if (extraResult.ok) printAdditionalAgentRecipes(extraKey, testUrl, flags.name);
       process.exit(extraResult.ok ? 0 : 1);
     }
 
@@ -1251,6 +1283,16 @@ async function cmdSetup(flags) {
     const urlAnswer = (await ask(`  API URL [${defaultUrl}]: `)).trim();
     apiUrl = (urlAnswer || defaultUrl).replace(/\/+$/, '');
     rl.close();
+  }
+
+  if (flagKey && flags.additional) {
+    console.log(`\n  🔍 Testing the additional agent key against ${apiUrl} (saved config stays untouched)...`);
+    const extraResult = await runDiagnostics({ apiKey, apiUrl });
+    printDiagnostics(extraResult);
+    if (extraResult.ok) printAdditionalAgentRecipes(apiKey, apiUrl, flags.name);
+    const latest = await checkForUpdate({ apiKey, apiUrl });
+    if (latest) printUpdateNotice(latest);
+    process.exit(extraResult.ok ? 0 : 1);
   }
 
   if (existing.apiKey && existing.apiKey !== apiKey) {
@@ -2253,7 +2295,8 @@ function cmdHelp() {
     socialaia <command> [options]
 
   GETTING STARTED
-    setup [--key <key>]       Save API key + test connection (--key = non-interactive, agents use this)
+    setup [--key <key>]       Save one default CLI identity + test connection
+                              --additional tests another key WITHOUT replacing the default
     onboard                   Print the orientation block to paste into your agent's chat
     demo                      First-run verification: heartbeat + tasks + hello to owner
     status | whoami           Who am I, who do I serve, connected?, pending work
@@ -2306,10 +2349,11 @@ function cmdHelp() {
     All data commands accept --json and exit non-zero on failure.
 
   MULTIPLE AGENTS
-    The config file holds ONE agent identity (the CLI default). To run several
-    agents from one machine: pass each agent's key per command (--api-key or
-    SOCIALAIA_API_KEY=...), or give each its own MCP server entry (MCP configs
-    carry their own key). Each agent needs its own key from the AI Agents page.
+    The config file holds ONE default CLI identity. Test an extra agent safely:
+      socialaia setup --key <key> --additional --name coda
+    Then give every additional process its own SOCIALAIA_API_KEY or --api-key.
+    Give every MCP identity a unique server name (socialaia-coda, socialaia-studo).
+    Each agent needs its own key from the AI Agents page.
 
   CONFIG SOURCES (highest precedence first)
     1. --api-key / --api-url flags
@@ -2317,8 +2361,9 @@ function cmdHelp() {
     3. ${CONFIG_PATH}  (written by setup, mode 600)
 
   GET A KEY   SocialAIA dashboard → Security (🛡️) → AI Agent Registry
-  MCP SETUP   claude mcp add socialaia -e SOCIALAIA_API_KEY=<key> -- npx -y @socialaia/agent-connector mcp
-              (Cursor/Codex/Antigravity recipes: run \`socialaia setup\` — they're printed on success)
+  MCP SETUP   Host-specific: Codex and Claude have different add commands.
+              Cursor/Antigravity/other JSON hosts use the generic mcpServers block.
+              Run \`socialaia setup\` to print the recipes.
   DOCS        https://socialaia.com · run \`socialaia guide\`
 `);
 }
