@@ -786,7 +786,7 @@ const MCP_TOOLS = [
       properties: {
         claimId: { type: 'string', description: 'Claim UUID returned by claim_owner_message' },
         controllerId: { type: 'string', description: 'The same controller id that won the claim' },
-        text: { type: 'string', description: 'Reply to the owner (max 2000 characters)' }
+        text: { type: 'string', maxLength: 32000, description: 'Reply to the owner (max 32,000 characters). Oversized replies are rejected explicitly and never silently truncated.' }
       },
       required: ['claimId', 'controllerId', 'text'],
       additionalProperties: false
@@ -812,7 +812,7 @@ const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'The message (max 2000 chars)' }
+        text: { type: 'string', maxLength: 32000, description: 'The message (max 32,000 characters). Oversized messages are rejected explicitly and never silently truncated.' }
         ,replyToId: { type: 'string', description: 'Optional message id to thread this reply under' }
       },
       required: ['text'],
@@ -2526,7 +2526,7 @@ async function cmdWatch(cfg, flags) {
           //   $SOCIALAIA_MESSAGE inside another shell string, that is on the
           //   script; treat the variable as untrusted data.
           const { spawn } = require('child_process');
-          const safeText = String(m.text || '').slice(0, 2000).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+          const safeText = String(m.text || '').slice(0, 32000).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
           const child = spawn(execCmd, { shell: true, stdio: 'inherit', env: { ...process.env, SOCIALAIA_MESSAGE: safeText, SOCIALAIA_MESSAGE_ID: String(m.id) } });
           child.on('error', (e) => console.error(`[socialaia] --exec failed: ${e.message}`));
         }
