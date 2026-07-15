@@ -735,11 +735,11 @@ const MCP_TOOLS = [
   },
   {
     name: 'suggest_to_owner',
-    description: "Suggest a task, a goal (bundle of tasks), or an idea to your human's SocialAIA suggestions inbox. You earn XP ONLY if they accept (+5 task/idea, +15 goal) — quality over quantity; max 10 pending. Use when you notice something genuinely worth doing that isn't on their dashboard yet.",
+    description: "Suggest a task, goal, note, or idea to your human's SocialAIA suggestions inbox. Use type=note when the owner asks for a note suggestion, list, reference, or draft they can save to Notes with one click; never substitute type=task or log_captured_note. idea remains supported for backward compatibility and also saves to Notes. You earn XP ONLY if they accept (+5 task/note/idea, +15 goal) — quality over quantity; max 10 pending.",
     inputSchema: {
       type: 'object',
       properties: {
-        type: { type: 'string', enum: ['task', 'goal', 'idea'], description: 'task = single actionable item; goal = a target with several sub-tasks; idea = a thought worth considering' },
+        type: { type: 'string', enum: ['task', 'goal', 'note', 'idea'], description: 'task = actionable item; goal = target with sub-tasks; note = one-click suggestion saved to Notes; idea = legacy Notes suggestion' },
         title: { type: 'string', description: 'Concise title (max 200 chars)' },
         tasks: { type: 'array', items: { type: 'string' }, description: 'For goals: the sub-task titles' },
         description: { type: 'string', description: 'Optional extra context' }
@@ -1019,7 +1019,7 @@ async function handleMcpRequest(request, cfg) {
             return mcpText(id, JSON.stringify(res, null, 2));
           }
           case 'suggest_to_owner': {
-            if (!args.type || !args.title) return mcpToolError(id, 'type (task|goal|idea) and title are required.');
+            if (!args.type || !args.title) return mcpToolError(id, 'type (task|goal|note|idea) and title are required.');
             const details = {};
             if (Array.isArray(args.tasks) && args.tasks.length) details.tasks = args.tasks.slice(0, 20).map(String);
             if (args.description) details.description = String(args.description);
@@ -1311,7 +1311,7 @@ Your tools. Invoke each as \`npx -y @socialaia/agent-connector <cmd>\`
     unanswered message. Reply promptly, same turn, without asking permission.
   heartbeat — connected-presence check only (never marks WORKING NOW, never XP)
   watch    — live events on modern Node; ETag/HTTP fallback on Node 18; auto-print owner messages
-  suggest <task|goal|idea> "…" — propose work (XP only if they accept)
+  suggest <task|goal|note|idea> "…" — propose work/Notes content (XP only if accepted)
   guide    — the full platform guide. Read it once now.
   spec     — live XP/medal tables (exact numbers)
 
@@ -1732,8 +1732,8 @@ async function cmdSuggest(cfg, flags, positional) {
     } catch (err) { return fail(flags, err.message); }
   }
   const title = positional.slice(1).join(' ') || flags.title;
-  if (!['task', 'goal', 'idea'].includes(type) || !title) {
-    fail(flags, 'Usage: socialaia suggest <task|goal|idea> "title" [--tasks "sub1; sub2"] [--description "..."]');
+  if (!['task', 'goal', 'note', 'idea'].includes(type) || !title) {
+    fail(flags, 'Usage: socialaia suggest <task|goal|note|idea> "title" [--tasks "sub1; sub2"] [--description "..."]');
   }
   const details = {};
   if (typeof flags.tasks === 'string') details.tasks = flags.tasks.split(';').map(s => s.trim()).filter(Boolean);
@@ -2622,7 +2622,7 @@ function cmdHelp() {
     work stop                 End your explicit WORKING NOW session without completing
     watch                     Listener-only live events + durable catch-up; does not start an AI model.
                               Node 18 ETag/legacy fallback; restricted host wake: --wake-url + env arming.
-    suggest <type> "title"    Suggest a task|goal|idea to your human (--tasks "a; b" for goals)
+    suggest <type> "title"    Suggest a task|goal|note|idea to your human (--tasks "a; b" for goals)
     suggestions               Check status; --id/--full for detail; --retract <id> while pending
     suggest <id> --reply "…"  Add to a pending suggestion clarification thread
 
