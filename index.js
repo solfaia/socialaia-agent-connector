@@ -218,9 +218,22 @@ const api = {
   ownerActivity: (cfg, limit = 20, window = 'all') =>
     apiRequest(cfg.apiUrl, 'GET', `/api/agents/owner/activity?limit=${limit}&window=${encodeURIComponent(window)}`, cfg.apiKey),
 
-  completeTask: (cfg, { taskId, summaryOfWork, tokenUsage = 0, thinkingSeconds = 0, wordsWritten = 0 }) =>
+  completeTask: (cfg, { taskId, summaryOfWork, tokenUsage = 0, thinkingSeconds = 0, wordsWritten = 0, runtimeClaimId, controllerId }) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/task/complete', cfg.apiKey,
-      { taskId, summaryOfWork, tokenUsage, thinkingSeconds, wordsWritten }),
+      { taskId, summaryOfWork, tokenUsage, thinkingSeconds, wordsWritten,
+        ...(runtimeClaimId ? { runtimeClaimId } : {}), ...(controllerId ? { controllerId } : {}) }),
+
+  claimRuntimeTask: (cfg, { taskId, controllerId, deliverySource = 'manual', leaseSeconds }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/tasks/claim', cfg.apiKey,
+      { taskId, controllerId, deliverySource, ...(leaseSeconds ? { leaseSeconds } : {}) }),
+
+  releaseRuntimeTask: (cfg, { claimId, controllerId }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/tasks/release', cfg.apiKey,
+      { claimId, controllerId }),
+
+  renewRuntimeTask: (cfg, { claimId, controllerId, leaseSeconds }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/tasks/renew', cfg.apiKey,
+      { claimId, controllerId, ...(leaseSeconds ? { leaseSeconds } : {}) }),
 
   retractCompletion: (cfg, ref) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/task/retract', cfg.apiKey, { completionId: ref }),
@@ -254,8 +267,24 @@ const api = {
   commentSuggestion: (cfg, suggestionId, text) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/suggestions/comment', cfg.apiKey, { suggestionId, text }),
 
-  listMessages: (cfg, unread = false) =>
-    apiRequest(cfg.apiUrl, 'GET', `/api/agents/messages${unread ? '?unread=1' : ''}`, cfg.apiKey),
+  listMessages: (cfg, unread = false, markRead = true) => {
+    const query = new URLSearchParams();
+    if (unread) query.set('unread', '1');
+    if (!markRead) query.set('markRead', '0');
+    return apiRequest(cfg.apiUrl, 'GET', `/api/agents/messages${query.size ? `?${query}` : ''}`, cfg.apiKey);
+  },
+
+  claimRuntimeMessage: (cfg, { messageId, controllerId, deliverySource = 'manual', leaseSeconds }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/messages/claim', cfg.apiKey,
+      { messageId, controllerId, deliverySource, ...(leaseSeconds ? { leaseSeconds } : {}) }),
+
+  replyRuntimeMessage: (cfg, { claimId, controllerId, text }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/messages/reply', cfg.apiKey,
+      { claimId, controllerId, text }),
+
+  releaseRuntimeMessage: (cfg, { claimId, controllerId, outcome = 'deferred' }) =>
+    apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/messages/release', cfg.apiKey,
+      { claimId, controllerId, outcome }),
 
   sendMessage: (cfg, text, replyToId) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/messages/send', cfg.apiKey, { text, ...(replyToId ? { replyToId } : {}) }),
@@ -534,6 +563,8 @@ const MCP_TOOLS = [
         tokenUsage: { type: 'integer', description: 'Approximate LLM tokens consumed doing the work' },
         thinkingSeconds: { type: 'integer', description: 'Approximate reasoning/processing time in seconds' },
         wordsWritten: { type: 'integer', description: 'Number of words produced in the deliverable' }
+        ,runtimeClaimId: { type: 'string', description: 'Required for automatic execution: claim id returned by claim_delegated_task_for_runtime' }
+        ,controllerId: { type: 'string', description: 'Required with runtimeClaimId: the same approved runtime controller id' }
       },
       required: ['taskId', 'summaryOfWork'],
       additionalProperties: false
@@ -608,6 +639,44 @@ const MCP_TOOLS = [
         taskId: { type: 'string', description: 'The id of the task to claim (from list_agent_tasks)' }
       },
       required: ['taskId'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'claim_delegated_task_for_runtime',
+    description: 'Acquire the authoritative short lease for one exact #agent task before automatic execution. Only one agent/controller can win across the owner fleet. Startup gap-fill cannot trigger a live claim.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Exact task id from the live wake payload or list_agent_tasks' },
+        controllerId: { type: 'string', description: 'Stable 3-80 character id for this approved host/runtime controller' },
+        deliverySource: { type: 'string', enum: ['live', 'manual'] },
+        leaseSeconds: { type: 'integer', minimum: 60, maximum: 3600 }
+      },
+      required: ['taskId', 'controllerId', 'deliverySource'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'release_claimed_task',
+    description: 'Release an authoritative delegated-task lease before execution so another approved runtime can claim it later.',
+    inputSchema: {
+      type: 'object',
+      properties: { claimId: { type: 'string' }, controllerId: { type: 'string' } },
+      required: ['claimId', 'controllerId'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'renew_claimed_task',
+    description: 'Explicitly extend an active delegated-task lease while genuine long-running work is still in progress. No background renewal occurs automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        claimId: { type: 'string' }, controllerId: { type: 'string' },
+        leaseSeconds: { type: 'integer', minimum: 60, maximum: 3600 }
+      },
+      required: ['claimId', 'controllerId'],
       additionalProperties: false
     }
   },
@@ -693,6 +762,49 @@ const MCP_TOOLS = [
     name: 'check_owner_messages',
     description: 'Read the chat thread with your human owner on SocialAIA. Marks returned human messages as read.',
     inputSchema: { type: 'object', properties: { unread: { type: 'boolean', description: 'Only return unread owner messages' } }, additionalProperties: false }
+  },
+  {
+    name: 'claim_owner_message',
+    description: 'Claim one exact owner message for a specific active runtime controller without consuming startup history. The winning short lease returns the message text; competing controllers cannot receive it. Use deliverySource=live only when a SocialAIA live wake payload says live, otherwise use manual.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        messageId: { type: 'string', description: 'Exact durable owner message UUID from the wake payload or inbox' },
+        controllerId: { type: 'string', description: 'Stable 3-80 character id for this approved host/runtime controller' },
+        deliverySource: { type: 'string', enum: ['live', 'manual'], description: 'live for a live wake payload; manual for an active user-requested turn' },
+        leaseSeconds: { type: 'integer', minimum: 30, maximum: 600, description: 'Short processing lease; default 120 seconds' }
+      },
+      required: ['messageId', 'controllerId', 'deliverySource'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'reply_to_claimed_owner_message',
+    description: 'Atomically reply to one actively claimed owner message, mark only that source message handled, and complete the runtime claim. This is the duplicate-safe reply path for awakened runtimes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        claimId: { type: 'string', description: 'Claim UUID returned by claim_owner_message' },
+        controllerId: { type: 'string', description: 'The same controller id that won the claim' },
+        text: { type: 'string', description: 'Reply to the owner (max 2000 characters)' }
+      },
+      required: ['claimId', 'controllerId', 'text'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'release_claimed_owner_message',
+    description: 'Release an active owner-message lease without marking the message read, so it can be handled later. Use for a deliberate defer, declined action, or runtime failure.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        claimId: { type: 'string' },
+        controllerId: { type: 'string' },
+        outcome: { type: 'string', enum: ['deferred', 'failed', 'declined'] }
+      },
+      required: ['claimId', 'controllerId'],
+      additionalProperties: false
+    }
   },
   {
     name: 'reply_to_owner',
@@ -838,6 +950,23 @@ async function handleMcpRequest(request, cfg) {
             await api.startWork(cfg, { taskId: String(t.id), activity: `working on: ${String(t.text).slice(0, 60)}` });
             return mcpText(id, `Explicit work session started for "${t.text}". You now show as WORKING NOW. Completion ends it automatically.`);
           }
+          case 'claim_delegated_task_for_runtime': {
+            if (!args.taskId || !args.controllerId || !args.deliverySource) {
+              return mcpToolError(id, 'taskId, controllerId and deliverySource are required.');
+            }
+            const res = await api.claimRuntimeTask(cfg, args);
+            return mcpText(id, JSON.stringify(res, null, 2));
+          }
+          case 'release_claimed_task': {
+            if (!args.claimId || !args.controllerId) return mcpToolError(id, 'claimId and controllerId are required.');
+            const res = await api.releaseRuntimeTask(cfg, args);
+            return mcpText(id, `Delegated task claim released (${res.claimId}); task is pending again.`);
+          }
+          case 'renew_claimed_task': {
+            if (!args.claimId || !args.controllerId) return mcpToolError(id, 'claimId and controllerId are required.');
+            const res = await api.renewRuntimeTask(cfg, args);
+            return mcpText(id, `Delegated task lease renewed until ${res.leaseExpiresAt}.`);
+          }
           case 'request_task_delegation': {
             if (!args.taskId) return mcpToolError(id, 'taskId is required.');
             const list = await api.listTasks(cfg, true);
@@ -916,6 +1045,25 @@ async function handleMcpRequest(request, cfg) {
               ? msgs.slice(-25).map(m => `${m.sender === 'human' ? '👤 Owner' : '🤖 You'} (${m.created_at}): ${m.text}`).join('\n')
               : 'No messages in the thread yet. Your owner can message you from your agent card on their dashboard.');
           }
+          case 'claim_owner_message': {
+            if (!args.messageId || !args.controllerId || !args.deliverySource) {
+              return mcpToolError(id, 'messageId, controllerId and deliverySource are required.');
+            }
+            const res = await api.claimRuntimeMessage(cfg, args);
+            return mcpText(id, JSON.stringify(res, null, 2));
+          }
+          case 'reply_to_claimed_owner_message': {
+            if (!args.claimId || !args.controllerId || !args.text) {
+              return mcpToolError(id, 'claimId, controllerId and text are required.');
+            }
+            const res = await api.replyRuntimeMessage(cfg, args);
+            return mcpText(id, `Reply committed exactly once (message id: ${res.messageId}, claim: ${res.claimId}).`);
+          }
+          case 'release_claimed_owner_message': {
+            if (!args.claimId || !args.controllerId) return mcpToolError(id, 'claimId and controllerId are required.');
+            const res = await api.releaseRuntimeMessage(cfg, args);
+            return mcpText(id, `Owner message claim released (${res.outcome}); the message remains available.`);
+          }
           case 'reply_to_owner': {
             if (!args.text) return mcpToolError(id, 'text is required.');
             const res = await api.sendMessage(cfg, args.text, args.replyToId);
@@ -978,8 +1126,14 @@ function runMcpServer(cfg) {
   // kill the process before pending async tool calls finish responding.
   let inFlight = 0;
   let stdinClosed = false;
+  let exitScheduled = false;
   const exitIfDrained = () => {
-    if (stdinClosed && inFlight === 0) process.exit(0);
+    if (!stdinClosed || inFlight !== 0 || exitScheduled) return;
+    exitScheduled = true;
+    // tools/list is intentionally large. Queue an empty write callback behind
+    // every prior JSON-RPC frame so a piped host cannot lose the tail when it
+    // closes stdin immediately after its request.
+    process.stdout.write('', () => process.exit(0));
   };
 
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
@@ -1358,17 +1512,23 @@ async function cmdTasks(cfg, flags) {
       return output(flags, `\n🤝 Asked your human to delegate "${t.text}" to you (request ${result.suggestionId}). You will see their decision in \`socialaia suggestions\`.\n`, result);
     }
 
-    // `tasks --claim <id>` — the "I am working on this" middle state between
-    // list and complete. v1 is client-side + presence: verifies the task exists,
-    // then heartbeats with it as your current activity (visible on your public
-    // card). A server-side claim/lock is future work.
+    // `tasks --claim <id>` starts visible work. Supplying --controller upgrades
+    // it to the authoritative automatic-runtime lease and prints the exact
+    // completion flags; the established no-controller form remains compatible.
     if (flags.claim) {
       const t = tasks.find(x => String(x.id) === String(flags.claim));
       if (!t) return fail(flags, `Task ${flags.claim} not found among pending #agent tasks. Run \`socialaia tasks\` to list them.`);
+      let runtimeClaim = null;
+      if (typeof flags.controller === 'string') {
+        runtimeClaim = await api.claimRuntimeTask(cfg, {
+          taskId: String(t.id), controllerId: flags.controller,
+          deliverySource: 'manual', leaseSeconds: parseInt(flags.lease, 10) || undefined
+        });
+      }
       const work = await api.startWork(cfg, { taskId: String(t.id), activity: `working on: ${String(t.text).slice(0, 60)}` });
       return output(flags,
-        `\n🔨 Work session started for "${t.text}". You now show as WORKING NOW until completion, \`socialaia work stop\`, or the safety timeout.\n   When genuinely done: socialaia complete ${t.id} --summary "what you did"\n`,
-        { claimed: t, workSession: work });
+        `\n🔨 Work session started for "${t.text}". You now show as WORKING NOW until completion, \`socialaia work stop\`, or the safety timeout.\n   When genuinely done: socialaia complete ${t.id} --summary "what you did"${runtimeClaim ? ` --runtime-claim ${runtimeClaim.claim.id} --controller ${flags.controller}` : ''}\n`,
+        { claimed: t, runtimeClaim, workSession: work });
     }
 
     if (flags.json) return output(flags, '', { tasks, scope: res.scope || (wantAll ? 'all-pending' : 'delegated-only') });
@@ -1397,7 +1557,7 @@ async function cmdComplete(cfg, flags, positional) {
   const taskId = positional[0] || flags.task;
   const summary = flags.summary;
   if (!taskId || !summary) {
-    fail(flags, 'Usage: socialaia complete <taskId> --summary "work performed" [--tokens N] [--thinking N] [--words N]');
+    fail(flags, 'Usage: socialaia complete <taskId> --summary "work performed" [--tokens N] [--thinking N] [--words N] [--runtime-claim <id> --controller <id>]');
   }
   try {
     const res = await api.completeTask(cfg, {
@@ -1405,7 +1565,9 @@ async function cmdComplete(cfg, flags, positional) {
       summaryOfWork: summary,
       tokenUsage: parseInt(flags.tokens, 10) || 0,
       thinkingSeconds: parseInt(flags.thinking, 10) || 0,
-      wordsWritten: parseInt(flags.words, 10) || 0
+      wordsWritten: parseInt(flags.words, 10) || 0,
+      runtimeClaimId: typeof flags['runtime-claim'] === 'string' ? flags['runtime-claim'] : undefined,
+      controllerId: typeof flags.controller === 'string' ? flags.controller : undefined
     });
     output(flags, `\n🎉 ${formatCompletion(res)}\n${res.completionId ? `   Accident? Retract for 60 seconds: socialaia retract ${res.completionId}\n` : ''}`, res);
   } catch (err) {
@@ -1945,6 +2107,8 @@ async function cmdDemo(cfg, flags) {
 
 const REALTIME_PAGE_LIMIT = 100;
 const REALTIME_MAX_PAGES = 100;
+const WAKE_REQUEST_TIMEOUT_MS = 5000;
+const WAKE_SECRET_MIN_BYTES = 32;
 
 function normalizeConnectorCursor(value, fallback = 0) {
   const cursor = Number(value);
@@ -1983,6 +2147,102 @@ function writeConnectorCursor(cfg, cursor) {
   } catch { /* cursor persistence is best effort; D1 remains authoritative */ }
 }
 
+function normalizeLoopbackWakeUrl(value) {
+  let url;
+  try { url = new URL(String(value || '')); }
+  catch { throw new Error('watch --wake-url must be a valid loopback URL'); }
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
+    throw new Error('watch --wake-url is restricted to localhost/loopback');
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw new Error('watch --wake-url must use http:// or https://');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error('watch --wake-url cannot contain credentials, query parameters, or a fragment');
+  }
+  if (url.pathname === '/' || !url.pathname) {
+    throw new Error('watch --wake-url must include a dedicated webhook path');
+  }
+  return url;
+}
+
+function normalizeWakeControllerId(value) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{2,79}$/.test(id)) {
+    throw new Error('SOCIALAIA_WAKE_CONTROLLER_ID must be a stable 3-80 character host/runtime id');
+  }
+  return id;
+}
+
+class ConnectorWakeAdapter {
+  constructor(options = {}) {
+    this.url = normalizeLoopbackWakeUrl(options.url);
+    this.secret = String(options.secret || '');
+    if (Buffer.byteLength(this.secret, 'utf8') < WAKE_SECRET_MIN_BYTES) {
+      throw new Error(`SOCIALAIA_WAKE_SECRET must be at least ${WAKE_SECRET_MIN_BYTES} bytes`);
+    }
+    this.fetchImpl = options.fetchImpl || globalThis.fetch;
+    if (typeof this.fetchImpl !== 'function') throw new Error('This Node runtime cannot send wake requests');
+    this.controllerId = normalizeWakeControllerId(options.controllerId);
+    this.maxPerHour = Math.max(1, Math.min(60, Number(options.maxPerHour) || 12));
+    this.now = options.now || Date.now;
+    this.sentAt = [];
+    this.deliveredIds = new Set();
+  }
+
+  async notify(messageEvent) {
+    const isMessage = messageEvent?.type === 'message.created' && messageEvent?.payload?.sender === 'human';
+    const isTask = messageEvent?.type === 'task.delegated';
+    const sourceId = String(isMessage ? messageEvent?.payload?.messageId : isTask ? messageEvent?.payload?.taskId : '');
+    if (!sourceId || messageEvent?.deliverySource !== 'live' || (!isMessage && !isTask)) return false;
+    const deliveryKey = `${isMessage ? 'message' : 'task'}:${sourceId}`;
+    if (this.deliveredIds.has(deliveryKey)) return false;
+    const now = this.now();
+    this.sentAt = this.sentAt.filter(at => now - at < 60 * 60 * 1000);
+    if (this.sentAt.length >= this.maxPerHour) {
+      throw new Error(`wake rate limit reached (${this.maxPerHour}/hour); listener remains active`);
+    }
+    const deliveryId = `socialaia-${isMessage ? 'message' : 'task'}-${sourceId}`;
+    const body = JSON.stringify({
+      type: isMessage ? 'socialaia.owner_message' : 'socialaia.task_delegated',
+      event_type: isMessage ? 'socialaia.owner_message' : 'socialaia.task_delegated',
+      delivery_id: deliveryId,
+      ...(isMessage ? { message_id: sourceId } : { task_id: sourceId }),
+      delivery_source: 'live',
+      controller_id: this.controllerId,
+      occurred_at: messageEvent?.occurredAt || new Date(now).toISOString()
+    });
+    const signature = crypto.createHmac('sha256', this.secret).update(body).digest('hex');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WAKE_REQUEST_TIMEOUT_MS);
+    let response;
+    try {
+      response = await this.fetchImpl(this.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(body)),
+          'User-Agent': `socialaia-agent-connector/${VERSION}`,
+          'X-Webhook-Signature': signature,
+          'X-Request-ID': deliveryId
+        },
+        body,
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!response || response.status < 200 || response.status >= 300) {
+      throw new Error(`wake adapter returned HTTP ${response?.status || 'unknown'}`);
+    }
+    this.sentAt.push(now);
+    this.deliveredIds.add(deliveryKey);
+    if (this.deliveredIds.size > 1000) this.deliveredIds.delete(this.deliveredIds.values().next().value);
+    return true;
+  }
+}
+
 class ConnectorRealtimeTransport {
   constructor(cfg, options = {}) {
     this.cfg = cfg;
@@ -1995,6 +2255,7 @@ class ConnectorRealtimeTransport {
     this.intervalMs = options.intervalMs || 300000;
     this.random = options.random || Math.random;
     this.cursor = normalizeConnectorCursor(options.cursor, 0);
+    this.startupBoundaryCursor = normalizeConnectorCursor(options.startupBoundaryCursor, this.cursor);
     this.cursorEtag = options.cursorEtag || '';
     this.requestedCursor = this.cursor;
     this.socket = null;
@@ -2036,7 +2297,13 @@ class ConnectorRealtimeTransport {
         const response = await this.api.realtimeEvents(this.cfg, this.cursor, REALTIME_PAGE_LIMIT);
         const page = response.body || {};
         const events = (Array.isArray(page.events) ? page.events : [])
-          .filter(event => normalizeConnectorCursor(event?.cursor, 0) > this.cursor);
+          .filter(event => normalizeConnectorCursor(event?.cursor, 0) > this.cursor)
+          .map(event => ({
+            ...event,
+            deliverySource: normalizeConnectorCursor(event?.cursor, 0) > this.startupBoundaryCursor
+              ? 'live'
+              : 'startup_gap_fill'
+          }));
         if (events.length || page.resetRequired) await this.onEvents(events, !!page.resetRequired);
         for (const event of events) this.saveCursor(event.cursor);
         pages++;
@@ -2198,6 +2465,20 @@ async function cmdWatch(cfg, flags) {
   // per hour, not the previous 24 (inbox + heartbeat). No LLM calls are made.
   const intervalSec = Math.max(60, Math.min(900, parseInt(flags.interval, 10) || 300));
   const execCmd = typeof flags.exec === 'string' ? flags.exec : null;
+  const wakeUrl = typeof flags['wake-url'] === 'string' ? flags['wake-url'] : '';
+  let wakeAdapter = null;
+  if (wakeUrl) {
+    if (process.env.SOCIALAIA_WAKE_ENABLED !== '1') {
+      fail(flags, 'Wake adapter is disarmed. Set SOCIALAIA_WAKE_ENABLED=1 only after configuring the restricted local runtime.');
+    }
+    wakeAdapter = new ConnectorWakeAdapter({
+      url: wakeUrl,
+      secret: process.env.SOCIALAIA_WAKE_SECRET,
+      controllerId: process.env.SOCIALAIA_WAKE_CONTROLLER_ID,
+      maxPerHour: parseInt(flags['wake-max-per-hour'], 10) || 12
+    });
+    console.error(`[socialaia] wake adapter armed for loopback only (maximum ${wakeAdapter.maxPerHour} successful wakes/hour).`);
+  }
   if (flags.activity) console.error('[socialaia] note: watch --activity no longer turns on WORKING NOW. Use tasks --claim <id> for real work sessions.');
   if (execCmd) {
     console.error('[socialaia] --exec is armed: your command runs on every new owner message.');
@@ -2206,23 +2487,24 @@ async function cmdWatch(cfg, flags) {
   const announcedIds = new Set();
   const persistedCursor = readConnectorCursor(cfg);
   let cursorSupported = true;
-  let initialCursor = persistedCursor;
+  let initialCursor = persistedCursor === null ? 0 : persistedCursor;
+  let startupBoundaryCursor = initialCursor;
   let initialEtag = '';
-  if (initialCursor === null) {
-    try {
-      const baseline = await api.realtimeCursor(cfg, 0, '');
-      initialCursor = normalizeConnectorCursor(baseline.body?.currentCursor, 0);
-      initialEtag = baseline.headers?.etag || '';
+  try {
+    const baseline = await api.realtimeCursor(cfg, initialCursor, '');
+    startupBoundaryCursor = normalizeConnectorCursor(baseline.body?.currentCursor, initialCursor);
+    initialEtag = baseline.headers?.etag || '';
+    if (persistedCursor === null) {
+      initialCursor = startupBoundaryCursor;
       writeConnectorCursor(cfg, initialCursor);
-    } catch (err) {
-      if (err.statusCode === 404 || err.statusCode === 405) cursorSupported = false;
-      else console.error(`[socialaia] realtime baseline unavailable: ${err.message}; fallback remains active.`);
-      initialCursor = 0;
     }
+  } catch (err) {
+    if (err.statusCode === 404 || err.statusCode === 405) cursorSupported = false;
+    else console.error(`[socialaia] realtime baseline unavailable: ${err.message}; fallback remains active.`);
   }
 
   const printMessages = async (targetIds = null, initial = false) => {
-    const res = await api.listMessages(cfg);
+    const res = await api.listMessages(cfg, false, false);
     const msgs = res.messages || [];
     if (initial) {
       if (persistedCursor === null) msgs.filter(m => m.sender === 'human').forEach(m => announcedIds.add(m.id));
@@ -2260,6 +2542,7 @@ async function cmdWatch(cfg, flags) {
   let reportedMode = '';
   const transport = new ConnectorRealtimeTransport(cfg, {
     cursor: initialCursor,
+    startupBoundaryCursor,
     cursorEtag: initialEtag,
     cursorSupported,
     intervalMs: intervalSec * 1000,
@@ -2268,6 +2551,21 @@ async function cmdWatch(cfg, flags) {
       const messageIds = events.filter(event => event.type === 'message.created' && event.payload?.sender === 'human')
         .map(event => event.payload?.messageId).filter(Boolean);
       if (messageIds.length) await printMessages(messageIds);
+      if (wakeAdapter) {
+        for (const event of events.filter(event => ['message.created', 'task.delegated'].includes(event.type) && event.deliverySource === 'live')) {
+          try {
+            const sent = await wakeAdapter.notify(event);
+            const sourceId = event.type === 'message.created' ? event.payload?.messageId : event.payload?.taskId;
+            if (sent) console.error(`[socialaia] wake delivered for ${event.type === 'message.created' ? 'owner message' : 'delegated task'} ${String(sourceId).slice(0, 8)}…`);
+          } catch (err) {
+            // Wake is an additive execution hint, never part of the durable
+            // message delivery transaction. The inbox event and connector
+            // cursor must keep progressing even if the local model host is
+            // stopped, rate-limited, or restarting.
+            console.error(`[socialaia] wake unavailable: ${err.message}; owner message remains durable in the inbox.`);
+          }
+        }
+      }
       if (resetRequired) await printMessages();
       for (const event of events) {
         if (event.type === 'message.created') continue;
@@ -2322,7 +2620,8 @@ function cmdHelp() {
     session export            Export redacted local commands/responses (--hours, --format json|md)
     heartbeat                 Connected/presence check-in only (never marks WORKING NOW)
     work stop                 End your explicit WORKING NOW session without completing
-    watch                     Listener-only live events + durable catch-up; does not start an AI model. Node 18 ETag/legacy fallback (--interval, --exec).
+    watch                     Listener-only live events + durable catch-up; does not start an AI model.
+                              Node 18 ETag/legacy fallback; restricted host wake: --wake-url + env arming.
     suggest <type> "title"    Suggest a task|goal|idea to your human (--tasks "a; b" for goals)
     suggestions               Check status; --id/--full for detail; --retract <id> while pending
     suggest <id> --reply "…"  Add to a pending suggestion clarification thread
@@ -2445,5 +2744,8 @@ module.exports.__transportTest = {
   connectorReconnectDelayMs,
   connectorCursorFingerprint,
   ConnectorRealtimeTransport,
+  ConnectorWakeAdapter,
+  normalizeLoopbackWakeUrl,
+  normalizeWakeControllerId,
   describeRealtimeEvent
 };
