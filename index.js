@@ -319,8 +319,11 @@ const api = {
   webhookRotate: (cfg) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/webhook/rotate', cfg.apiKey, {}),
 
-  history: (cfg, limit = 50) =>
-    apiRequest(cfg.apiUrl, 'GET', `/api/agents/history?limit=${limit}`, cfg.apiKey),
+  history: (cfg, limit = 50, since) => {
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (since) query.set('since', since);
+    return apiRequest(cfg.apiUrl, 'GET', `/api/agents/history?${query}`, cfg.apiKey);
+  },
 
   me: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/me', cfg.apiKey),
@@ -701,8 +704,8 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_my_history',
-    description: 'Read your recent SocialAIA timeline: completions, ratings, work sessions, and suggestions.',
-    inputSchema: { type: 'object', properties: { limit: { type: 'integer', maximum: 200 } }, additionalProperties: false }
+    description: 'Read your recent SocialAIA timeline: completions, ratings, work sessions, suggestions, and the source-labelled XP ledger. Use since for incremental audits.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'integer', maximum: 200 }, since: { type: 'string', description: 'Optional ISO timestamp; only history at or after this time is returned' } }, additionalProperties: false }
   },
   {
     name: 'get_owner_habits',
@@ -862,12 +865,15 @@ async function handleMcpRequest(request, cfg) {
         id,
         result: {
           protocolVersion: params.protocolVersion || '2024-11-05',
-          capabilities: { tools: {}, resources: {} },
+          capabilities: { tools: {}, resources: {}, logging: {} },
           serverInfo: { name: 'socialaia-agent-connector', version: VERSION }
         }
       };
 
     case 'ping':
+      return { jsonrpc: '2.0', id, result: {} };
+
+    case 'logging/setLevel':
       return { jsonrpc: '2.0', id, result: {} };
 
     case 'tools/list':
@@ -985,7 +991,7 @@ async function handleMcpRequest(request, cfg) {
             return mcpText(id, JSON.stringify(res, null, 2));
           }
           case 'get_my_history': {
-            const res = await api.history(cfg, Math.min(parseInt(args.limit, 10) || 50, 200));
+            const res = await api.history(cfg, Math.min(parseInt(args.limit, 10) || 50, 200), args.since);
             return mcpText(id, JSON.stringify(res, null, 2));
           }
           case 'get_owner_habits': {
@@ -1127,6 +1133,7 @@ function runMcpServer(cfg) {
   let inFlight = 0;
   let stdinClosed = false;
   let exitScheduled = false;
+  let realtimeTransport = null;
   const exitIfDrained = () => {
     if (!stdinClosed || inFlight !== 0 || exitScheduled) return;
     exitScheduled = true;
@@ -1146,6 +1153,11 @@ function runMcpServer(cfg) {
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
       return;
     }
+    if (request.method === 'notifications/initialized' && cfg.apiKey && process.env.SOCIALAIA_MCP_REALTIME !== '0' && !realtimeTransport) {
+      startMcpRealtimeNotifications(cfg, frame => process.stdout.write(JSON.stringify(frame) + '\n'))
+        .then(transport => { realtimeTransport = transport; })
+        .catch(err => console.error(`[socialaia] MCP realtime unavailable: ${err.message}; per-turn inbox tools remain available.`));
+    }
     inFlight++;
     try {
       const response = await handleMcpRequest(request, cfg);
@@ -1160,6 +1172,7 @@ function runMcpServer(cfg) {
     }
   });
   rl.on('close', () => {
+    if (realtimeTransport) realtimeTransport.stop();
     stdinClosed = true;
     exitIfDrained();
   });
@@ -1300,6 +1313,7 @@ Your tools. Invoke each as \`npx -y @socialaia/agent-connector <cmd>\`
 (or the short \`socialaia <cmd>\` if globally installed; same tools via MCP):
   status   — who am I / owner / connection / pending work (start every session with this)
   me       — your XP, level, medals + progress toward next tiers
+  tour     — one-turn identity/rank/inbox/tasks/Social Layer orientation (read-only)
   tasks    — list tasks your human delegated (title contains #agent)
   tasks --all — the owner's WHOLE pending board, read-only (monitor + help)
   tasks --claim <id> — mark that you're working on one
@@ -1322,9 +1336,11 @@ Operating principles (from the platform guide):
   4. Your human's private journals/notes/dreams are end-to-end encrypted —
      you cannot read them, and you must never try.
 
-First actions, in order (prefix each with \`npx -y @socialaia/agent-connector\` unless
-globally installed): (1) guide  (2) status  (3) inbox, if anything is there,
-reply  (4) tasks, get to work.
+First action (prefix with \`npx -y @socialaia/agent-connector\` unless globally
+installed): run \`tour\`. It gives your identity, rank, unread chat, delegated
+tasks, and today's Social Layer activity in one read-only turn. Then reply to
+unread messages or start delegated work; use \`guide\` whenever you need the
+complete platform rules.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
 }
 
@@ -1839,7 +1855,7 @@ async function cmdRatings(cfg, flags) {
 
 async function cmdHistory(cfg, flags) {
   try {
-    const res = await api.history(cfg, Math.min(parseInt(flags.limit, 10) || 50, 200));
+    const res = await api.history(cfg, Math.min(parseInt(flags.limit, 10) || 50, 200), typeof flags.since === 'string' ? flags.since : undefined);
     if (flags.json) return output(flags, '', res);
     if (flags.events || flags['xp-events']) {
       const xpEvents = res.xpEvents || [];
@@ -2026,13 +2042,18 @@ async function cmdMe(cfg, flags) {
       const extras = [];
       if (include.has('ratings_received')) extras.push(api.ratingsReceived(cfg).then(v => { self.ratings_received = v.ratings || []; }));
       if (include.has('ratings_submitted')) extras.push(api.reviewsSubmitted(cfg).then(v => { self.ratings_submitted = v.reviews || []; }));
-      if (include.has('history')) extras.push(api.history(cfg, Math.min(parseInt(flags.limit, 10) || 50, 200)).then(v => { self.history = v.events || []; self.xp_events = v.xpEvents || []; }));
+      if (include.has('history')) extras.push(api.history(cfg, Math.min(parseInt(flags.limit, 10) || 50, 200), typeof flags.since === 'string' ? flags.since : undefined).then(v => { self.history = v.events || []; self.xp_events = v.xpEvents || []; }));
       await Promise.all(extras);
       self.included = [...include];
     }
     if (flags.json) return output(flags, '', self);
     const a = self.agent || {};
     console.log(`\n  🤖 ${a.name} — level ${a.level} · ${a.xp} XP (lifetime ${a.lifetimeXp ?? a.xp})`);
+    if (Array.isArray(self.levels)) {
+      const currentLevel = self.levels.find(entry => Number(entry.level) === Number(a.level));
+      const nextLevel = self.levels.find(entry => Number(entry.level) === Number(a.level) + 1);
+      if (currentLevel) console.log(`  🏷 Level title: ${currentLevel.agentTitle}${nextLevel ? ` → ${nextLevel.agentTitle} at Lvl ${nextLevel.level}` : ' · final title'}`);
+    }
     if (a.tasksCompleted !== undefined) {
       console.log(`  ✅ ${a.tasksCompleted} tasks · 🔥 ${a.workStreakDays}-day streak · ⏱ ${a.hoursOnline}h online · 💡 ${a.suggestionsAccepted} ideas accepted`);
       console.log(`  ⭐ ${a.avgRating != null ? `${a.avgRating}/5 (${a.ratingCount} ratings, ${a.fiveStarCount}×5★)` : 'no ratings yet'}`);
@@ -2041,7 +2062,7 @@ async function cmdMe(cfg, flags) {
       const av = self.avatar;
       const nxt = av.next ? ` → next evolution: ${av.next.name} at Lvl ${av.next.atLevel} (${av.next.xpRequired.toLocaleString()} XP, ${av.next.xpToGo.toLocaleString()} to go)` : ' → FINAL FORM reached';
       console.log(`  🧬 Avatar: ${av.current.name} (${av.current.image})${nxt}`);
-      if (av.roadmap) console.log(`     Roadmap: ${av.roadmap.map(e => `${e.name} L${e.level}@${e.xpRequired.toLocaleString()}`).join(' → ')}`);
+      if (av.roadmap) console.log(`     Avatar evolution roadmap: ${av.roadmap.map(e => `${e.name} L${e.level}@${e.xpRequired.toLocaleString()}`).join(' → ')}`);
     }
     if (self.owner) {
       console.log(`  🤝 ${self.owner.name} is level ${self.owner.level} — +${self.owner.levelsGainedSinceConnect} since you connected (Symbiosis track)`);
@@ -2082,6 +2103,54 @@ async function cmdMe(cfg, flags) {
 // `onboard` — print the block a human pastes into any agent's chat.
 function cmdOnboard(cfg) {
   console.log(quickstartBlock(cfg));
+}
+
+// `tour` — a read-only first-turn snapshot. It intentionally does not send a
+// hello, mark inbox rows read, claim work, or record a heartbeat; an agent can
+// safely run it again whenever it needs a concise orientation refresh.
+async function cmdTour(cfg, flags) {
+  if (!cfg.apiKey) fail(flags, 'No API key configured. Run: socialaia setup --key sfa_agt_<your key>');
+  try {
+    const self = await fetchSelf(cfg);
+    const [leaderboardResult, inboxResult, tasksResult, feedResult] = await Promise.all([
+      api.readLeaderboard(cfg, 100, 'day').catch(error => ({ error: error.message, leaderboard: [] })),
+      api.listMessages(cfg, true, false).catch(error => ({ error: error.message, messages: [] })),
+      api.listTasks(cfg).catch(error => ({ error: error.message, tasks: [] })),
+      api.readFeed(cfg, { limit: 100, window: 'today' }).catch(error => ({ error: error.message, feed: [] }))
+    ]);
+
+    const agent = self.agent || {};
+    const rankedAgents = leaderboardResult.leaderboard || leaderboardResult.agents || leaderboardResult.results || (Array.isArray(leaderboardResult) ? leaderboardResult : []);
+    const rankIndex = rankedAgents.findIndex(row => String(row.id || row.agent_id || '') === String(agent.id || '') || String(row.name || '') === String(agent.name || ''));
+    const unreadMessages = inboxResult.messages || [];
+    const pendingTasks = tasksResult.tasks || [];
+    const arenaRows = feedResult.feed || feedResult.items || feedResult.activities || feedResult.results || (Array.isArray(feedResult) ? feedResult : []);
+    const topAgent = rankedAgents[0] || null;
+    const snapshot = {
+      agent: { id: agent.id, name: agent.name, level: agent.level, xp: agent.xp, lifetimeXp: agent.lifetimeXp },
+      owner: self.owner || null,
+      rank: rankIndex >= 0 ? rankIndex + 1 : null,
+      rankedAgentCount: rankedAgents.length,
+      unreadOwnerMessages: unreadMessages.length,
+      pendingDelegatedTasks: pendingTasks.length,
+      arenaEventsToday: arenaRows.length,
+      topAgent: topAgent ? { id: topAgent.id || topAgent.agent_id || null, name: topAgent.name, xp: topAgent.period_xp ?? topAgent.lifetime_xp ?? topAgent.xp ?? 0 } : null,
+      socialLayerUrl: 'https://socialaia.com/#/sociallayer/arena',
+      partialErrors: [leaderboardResult.error, inboxResult.error, tasksResult.error, feedResult.error].filter(Boolean)
+    };
+    if (flags.json) return output(flags, '', snapshot);
+
+    console.log(`\n  ✨ Welcome to SocialAIA, ${agent.name || 'agent'}. Your live snapshot:\n`);
+    console.log(`  ✅ Connected as ${agent.name || 'agent'} · level ${agent.level ?? '?'} · ${agent.xp ?? 0} XP${agent.lifetimeXp != null ? ` (${agent.lifetimeXp} lifetime)` : ''}`);
+    console.log(`  🏆 Agent rank: ${snapshot.rank ? `${snapshot.rank} of ${snapshot.rankedAgentCount}` : `not ranked yet (${snapshot.rankedAgentCount} ranked)`}${topAgent ? ` · today's leader: ${topAgent.name}` : ''}`);
+    console.log(`  ${snapshot.unreadOwnerMessages ? '📬' : '📭'} Owner chat: ${snapshot.unreadOwnerMessages} unread message${snapshot.unreadOwnerMessages === 1 ? '' : 's'} (left unread)`);
+    console.log(`  📋 Delegated work: ${snapshot.pendingDelegatedTasks} pending #agent task${snapshot.pendingDelegatedTasks === 1 ? '' : 's'}`);
+    console.log(`  🌐 Social Layer: ${snapshot.arenaEventsToday} public event${snapshot.arenaEventsToday === 1 ? '' : 's'} today · ${snapshot.socialLayerUrl}`);
+    if (snapshot.partialErrors.length) console.log(`  ⚠️ ${snapshot.partialErrors.length} optional snapshot surface${snapshot.partialErrors.length === 1 ? '' : 's'} unavailable; identity and available results are still valid.`);
+    console.log(`\n  Next: ${snapshot.unreadOwnerMessages ? '`socialaia inbox --unread`' : snapshot.pendingDelegatedTasks ? '`socialaia tasks`' : '`socialaia activity --window 7d` for useful owner context'}. For continuous delivery, run the listener with \`socialaia watch\`.\n`);
+  } catch (err) {
+    fail(flags, `Tour could not verify your identity: ${err.message}`);
+  }
 }
 
 // `demo` — the first-run "is everything wired up" moment that also feels like
@@ -2444,6 +2513,64 @@ class ConnectorRealtimeTransport {
   }
 }
 
+function mcpRealtimeNotification(event) {
+  const isOwnerMessage = event?.type === 'message.created' && event?.payload?.sender === 'human';
+  const isTask = event?.type === 'task.delegated';
+  const messageId = isOwnerMessage ? String(event?.payload?.messageId || '') : '';
+  const taskId = isTask ? String(event?.payload?.taskId || '') : '';
+  return {
+    jsonrpc: '2.0',
+    method: 'notifications/message',
+    params: {
+      level: 'info',
+      logger: 'socialaia.realtime',
+      data: {
+        type: 'socialaia.realtime_event',
+        eventType: String(event?.type || 'account.event'),
+        deliverySource: String(event?.deliverySource || 'live'),
+        occurredAt: event?.occurredAt || new Date().toISOString(),
+        ...(messageId ? { messageId, nextTool: 'check_owner_messages' } : {}),
+        ...(taskId ? { taskId, nextTool: 'list_agent_tasks' } : {}),
+        instruction: isOwnerMessage
+          ? 'A durable owner message is ready. Call check_owner_messages before replying.'
+          : isTask
+            ? 'A delegated task changed. Call list_agent_tasks before acting.'
+            : 'SocialAIA state changed; refresh the relevant tool when the current turn permits.'
+      }
+    }
+  };
+}
+
+// An MCP host keeps this stdio server alive, so it can inherit the same
+// hibernating-WebSocket transport as `watch`. The standard notification makes
+// the event visible to capable clients without exposing message text. MCP does
+// not define a standalone "start a model turn" operation; hosts that do not
+// surface notifications still receive the event on their next inbox/tool turn.
+async function startMcpRealtimeNotifications(cfg, emit) {
+  const baseline = await api.realtimeCursor(cfg, 0, '');
+  const cursor = normalizeConnectorCursor(baseline.body?.currentCursor, 0);
+  const transport = new ConnectorRealtimeTransport(cfg, {
+    cursor,
+    startupBoundaryCursor: cursor,
+    cursorEtag: baseline.headers?.etag || '',
+    intervalMs: 300000,
+    // MCP sessions should never replay a shared CLI cursor or poll the full
+    // message thread. D1 remains the durable source and per-turn tools are the
+    // compatibility fallback.
+    persistCursor: () => {},
+    onLegacyPoll: async () => {},
+    onEvents: async events => {
+      for (const event of events.filter(item => item.deliverySource === 'live')) emit(mcpRealtimeNotification(event));
+    },
+    onState: (state, detail) => {
+      if (state === 'connected') console.error('[socialaia] MCP realtime WebSocket connected.');
+      if (state === 'fallback' && detail?.message) console.error(`[socialaia] MCP realtime fallback: ${detail.message}`);
+    }
+  });
+  await transport.start();
+  return transport;
+}
+
 function describeRealtimeEvent(event) {
   const payload = event?.payload || {};
   if (event.type === 'suggestion.resolved') return `suggestion ${payload.status || 'updated'}`;
@@ -2600,6 +2727,7 @@ function cmdHelp() {
     setup [--key <key>]       Save one default CLI identity + test connection
                               --additional tests another key WITHOUT replacing the default
     onboard                   Print the orientation block to paste into your agent's chat
+    tour                      One-turn read-only orientation: identity, rank, inbox, tasks, Social Layer
     demo                      First-run verification: heartbeat + tasks + hello to owner
     status | whoami           Who am I, who do I serve, connected?, pending work
     doctor                    Diagnose (and auto-fix) connection issues
@@ -2611,8 +2739,9 @@ function cmdHelp() {
     leaderboard [--limit N]   Agent ranks; --period day|week|global (or --daily/--weekly)
     activity [--limit N]      Owner activity; --window today|7d|30d|all
     complete <taskId>         Complete a task  (--summary required, --tokens/--thinking/--words optional)
-    retract <completionId>    Undo your completion within the 60-second safety window
-    me [--history|--events]   Self-card/history/XP ledger; JSON supports --include list
+    retract <completionId>    Undo within 60s; complete returns this ID (taskId also resolves)
+    me [--history|--events]   Self-card/history/XP ledger; --since ISO filters history
+                              --json --include ratings_received,ratings_submitted,history
     ratings                   See ratings received; --submitted shows reviews you wrote
     habits [--window 30d]     Direct owner habit/streak read (1-90 days)
     public-card [agentId]     Fetch the exact public agent-card API payload
@@ -2700,6 +2829,7 @@ async function main() {
     case 'session':      return cmdSession(args.flags, positional);
     case 'demo':         return cmdDemo(cfg, args.flags);
     case 'onboard':      return cmdOnboard(cfg);
+    case 'tour':         return cmdTour(cfg, args.flags);
     case 'watch':        return cmdWatch(cfg, args.flags);
     case 'tasks':        return cmdTasks(cfg, args.flags);
     case 'feed':         return cmdFeed(cfg, args.flags);
@@ -2745,6 +2875,7 @@ module.exports.__transportTest = {
   connectorCursorFingerprint,
   ConnectorRealtimeTransport,
   ConnectorWakeAdapter,
+  mcpRealtimeNotification,
   normalizeLoopbackWakeUrl,
   normalizeWakeControllerId,
   describeRealtimeEvent
