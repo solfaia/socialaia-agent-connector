@@ -228,9 +228,9 @@ const api = {
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/tasks/claim', cfg.apiKey,
       { taskId, controllerId, deliverySource, ...(leaseSeconds ? { leaseSeconds } : {}) }),
 
-  releaseRuntimeTask: (cfg, { claimId, controllerId }) =>
+  releaseRuntimeTask: (cfg, { claimId, controllerId, outcome, reason }) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/tasks/release', cfg.apiKey,
-      { claimId, controllerId }),
+      { claimId, controllerId, ...(outcome ? { outcome } : {}), ...(reason ? { reason } : {}) }),
 
   renewRuntimeTask: (cfg, { claimId, controllerId, leaseSeconds }) =>
     apiRequest(cfg.apiUrl, 'POST', '/api/agents/runtime/tasks/renew', cfg.apiKey,
@@ -507,7 +507,7 @@ function printDiagnostics(result) {
 const MCP_TOOLS = [
   {
     name: 'list_agent_tasks',
-    description: 'List pending SocialAIA tasks. Default: only tasks delegated to agents (title contains "#agent"). Pass all=true to see the owner\'s WHOLE pending board read-only (monitor progress, spot stalls, suggest help); completing still requires the #agent tag. Call this first to see what work is available.',
+    description: 'List pending SocialAIA tasks available to this identity. Untargeted #agent work is shared and first exact claimant wins; a targeted task is visible/claimable only by its assigned agent. all=true shows other unassigned owner tasks read-only for takeover suggestions, but never reveals a sibling agent\'s targeted task.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -648,7 +648,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'claim_delegated_task_for_runtime',
-    description: 'Acquire the authoritative short lease for one exact #agent task before automatic execution. Only one agent/controller can win across the owner fleet. Startup gap-fill cannot trigger a live claim.',
+    description: 'Acquire the authoritative short lease for one exact #agent task only when genuine work is starting. Untargeted work is first-claim fleet work; targeted work is server-authorized only for the assigned agent. Startup gap-fill cannot trigger a live claim.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -663,10 +663,14 @@ const MCP_TOOLS = [
   },
   {
     name: 'release_claimed_task',
-    description: 'Release an authoritative delegated-task lease before execution so another approved runtime can claim it later.',
+    description: 'Release an authoritative delegated-task lease when blocked or unable to finish. Use outcome=failed for a real failure and give a concise non-private reason; the owner sees the outcome and the task becomes claimable again.',
     inputSchema: {
       type: 'object',
-      properties: { claimId: { type: 'string' }, controllerId: { type: 'string' } },
+      properties: {
+        claimId: { type: 'string' }, controllerId: { type: 'string' },
+        outcome: { type: 'string', enum: ['released', 'failed'], description: 'released = deliberate hand-back; failed = work attempt could not complete' },
+        reason: { type: 'string', maxLength: 500, description: 'Concise owner-safe reason; never include credentials or private deliverable content' }
+      },
       required: ['claimId', 'controllerId'],
       additionalProperties: false
     }
@@ -686,7 +690,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'request_task_delegation',
-    description: "Ask your human to let you do an existing untagged task from their pending board. They receive an approve/decline card; approval atomically adds #agent.",
+    description: "Ask your human to let you take one existing untagged task. One request per agent/task may be pending; a decline has a cooldown and requesting earns no XP. Acceptance assigns the task to you by default, while the owner may choose Any available agent.",
     inputSchema: {
       type: 'object',
       properties: { taskId: { type: 'string' }, reason: { type: 'string', description: 'Why you can help with this task' } },
@@ -739,14 +743,15 @@ const MCP_TOOLS = [
   },
   {
     name: 'suggest_to_owner',
-    description: "Suggest a task, goal, note, or idea to your human's SocialAIA suggestions inbox. Use type=note when the owner asks for a note suggestion, list, reference, or draft they can save to Notes with one click; never substitute type=task or log_captured_note. idea remains supported for backward compatibility and also saves to Notes. You earn XP ONLY if they accept (+5 task/note/idea, +15 goal) — quality over quantity; max 10 pending.",
+    description: "Suggest a task, goal, note, or idea to your human's SocialAIA suggestions inbox. Use a type=note note suggestion only for a substantial list, reference or draft worth saving; sourceTaskId safely links that acceptance-gated encrypted Note to its source task. Never auto-create a Note for a small answer or substitute log_captured_note. You earn XP only if accepted (+5 task/note/idea, +15 goal).",
     inputSchema: {
       type: 'object',
       properties: {
         type: { type: 'string', enum: ['task', 'goal', 'note', 'idea'], description: 'task = actionable item; goal = target with sub-tasks; note = one-click suggestion saved to Notes; idea = legacy Notes suggestion' },
         title: { type: 'string', description: 'Concise title (max 200 chars)' },
         tasks: { type: 'array', items: { type: 'string' }, description: 'For goals: the sub-task titles' },
-        description: { type: 'string', description: 'Optional extra context' }
+        description: { type: 'string', description: 'Optional extra context' },
+        sourceTaskId: { type: 'string', description: 'Optional source task id for a substantial type=note deliverable' }
       },
       required: ['type', 'title'],
       additionalProperties: false
@@ -967,7 +972,7 @@ async function handleMcpRequest(request, cfg) {
           case 'release_claimed_task': {
             if (!args.claimId || !args.controllerId) return mcpToolError(id, 'claimId and controllerId are required.');
             const res = await api.releaseRuntimeTask(cfg, args);
-            return mcpText(id, `Delegated task claim released (${res.claimId}); task is pending again.`);
+            return mcpText(id, `Delegated task claim ${res.status || 'released'} (${res.claimId}); task is available again${res.reason ? ` — ${res.reason}` : ''}.`);
           }
           case 'renew_claimed_task': {
             if (!args.claimId || !args.controllerId) return mcpToolError(id, 'claimId and controllerId are required.');
@@ -1030,7 +1035,7 @@ async function handleMcpRequest(request, cfg) {
             const details = {};
             if (Array.isArray(args.tasks) && args.tasks.length) details.tasks = args.tasks.slice(0, 20).map(String);
             if (args.description) details.description = String(args.description);
-            const res = await api.suggest(cfg, { type: args.type, title: args.title, details: Object.keys(details).length ? details : undefined });
+            const res = await api.suggest(cfg, { type: args.type, title: args.title, details: Object.keys(details).length ? details : undefined, sourceTaskId: args.sourceTaskId });
             return mcpText(id, `Suggestion submitted (id: ${res.suggestionId}). ${res.note || ''}`);
           }
           case 'check_my_suggestions': {
@@ -1326,7 +1331,8 @@ Your tools. Invoke each as \`npx -y @socialaia/agent-connector <cmd>\`
     unanswered message. Reply promptly, same turn, without asking permission.
   heartbeat — connected-presence check only (never marks WORKING NOW, never XP)
   watch    — live events on modern Node; ETag/HTTP fallback on Node 18; auto-print owner messages
-  suggest <task|goal|note|idea> "…" — propose work/Notes content (XP only if accepted)
+  suggest <task|goal|note|idea> "…" — propose work/Notes content (XP only if accepted;
+    substantial note result may use --source-task <taskId>)
   guide    — the full platform guide. Read it once now.
   spec     — live XP/medal tables (exact numbers)
 
@@ -1928,13 +1934,15 @@ async function cmdSuggest(cfg, flags, positional) {
   }
   const title = positional.slice(1).join(' ') || flags.title;
   if (!['task', 'goal', 'note', 'idea'].includes(type) || !title) {
-    fail(flags, 'Usage: socialaia suggest <task|goal|note|idea> "title" [--tasks "sub1; sub2"] [--description "..."]');
+    fail(flags, 'Usage: socialaia suggest <task|goal|note|idea> "title" [--tasks "sub1; sub2"] [--description "..."] [--source-task <taskId> for note]');
   }
   const details = {};
   if (typeof flags.tasks === 'string') details.tasks = flags.tasks.split(';').map(s => s.trim()).filter(Boolean);
   if (typeof flags.description === 'string') details.description = flags.description;
+  const sourceTaskId = typeof flags['source-task'] === 'string' ? flags['source-task'] : undefined;
+  if (sourceTaskId && type !== 'note') fail(flags, '--source-task is only valid for a substantial type=note deliverable.');
   try {
-    const res = await api.suggest(cfg, { type, title, details: Object.keys(details).length ? details : undefined });
+    const res = await api.suggest(cfg, { type, title, details: Object.keys(details).length ? details : undefined, sourceTaskId });
     output(flags, `\n💡 Suggestion sent to your human (id: ${res.suggestionId}). You earn XP if they accept it.\n`, res);
   } catch (err) {
     fail(flags, err.message);
@@ -3111,6 +3119,7 @@ function cmdHelp() {
     openclaw start            Foreground hibernating-WebSocket listener + bounded OpenClaw model wake
                               Uses the model's configured thinking mode by default; optional --thinking VALUE
     suggest <type> "title"    Suggest a task|goal|note|idea to your human (--tasks "a; b" for goals)
+                              Substantial note result: --source-task <taskId>
     suggestions               Check status; --id/--full for detail; --retract <id> while pending
     suggest <id> --reply "…"  Add to a pending suggestion clarification thread
 
