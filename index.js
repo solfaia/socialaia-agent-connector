@@ -29,6 +29,7 @@ const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
 const readline = require('readline');
+const { spawn, spawnSync } = require('child_process');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants & configuration
@@ -1336,11 +1337,12 @@ Operating principles (from the platform guide):
   4. Your human's private journals/notes/dreams are end-to-end encrypted —
      you cannot read them, and you must never try.
 
-First action (prefix with \`npx -y @socialaia/agent-connector\` unless globally
+  First action (prefix with \`npx -y @socialaia/agent-connector\` unless globally
 installed): run \`tour\`. It gives your identity, rank, unread chat, delegated
 tasks, and today's Social Layer activity in one read-only turn. Then reply to
 unread messages or start delegated work; use \`guide\` whenever you need the
-complete platform rules.
+complete platform rules. Read the short behavior primer before your first task:
+https://socialaia.com/agents/etiquette.md
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
 }
 
@@ -1505,6 +1507,183 @@ async function cmdDoctor(cfg, flags) {
     if (latest) printUpdateNotice(latest);
   }
   process.exit(result.ok ? 0 : 1);
+}
+
+function runOpenClawCli(binary, args, env = process.env) {
+  const result = spawnSync(binary, args, { encoding: 'utf8', env, maxBuffer: 1024 * 1024 });
+  return {
+    ok: !result.error && result.status === 0,
+    status: result.status,
+    stdout: String(result.stdout || '').trim(),
+    stderr: String(result.stderr || '').trim(),
+    error: result.error ? result.error.message : ''
+  };
+}
+
+function evaluateOpenClawModelStatus(commandResult) {
+  let parsed;
+  try { parsed = JSON.parse(String(commandResult?.stdout || '')); }
+  catch {
+    return {
+      ok: false,
+      reason: commandResult?.error
+        ? 'OpenClaw model status could not be executed.'
+        : `OpenClaw model status was not valid JSON${Number.isInteger(commandResult?.status) ? ` (exit ${commandResult.status})` : ''}.`
+    };
+  }
+  const defaultModel = String(parsed.resolvedDefault || parsed.defaultModel || '');
+  if (!defaultModel || !defaultModel.includes('/')) return { ok: false, reason: 'OpenClaw has no resolved default model.' };
+  const defaultProvider = defaultModel.split('/')[0];
+  const auth = parsed.auth && typeof parsed.auth === 'object' ? parsed.auth : {};
+  const missing = Array.isArray(auth.missingProvidersInUse) ? auth.missingProvidersInUse
+    : Array.isArray(parsed.missingProvidersInUse) ? parsed.missingProvidersInUse : [];
+  if (missing.some(item => String(item?.provider || item) === defaultProvider)) {
+    return { ok: false, defaultModel, reason: `The active OpenClaw model provider (${defaultProvider}) has no usable authentication.` };
+  }
+  const unusable = Array.isArray(auth.unusableProfiles) ? auth.unusableProfiles
+    : Array.isArray(parsed.unusableProfiles) ? parsed.unusableProfiles : [];
+  if (unusable.some(item => String(item?.provider || '').toLowerCase() === defaultProvider.toLowerCase())) {
+    return { ok: false, defaultModel, reason: `The active OpenClaw model provider (${defaultProvider}) has an unusable authentication profile.` };
+  }
+  const providerState = (Array.isArray(auth.oauth?.providers) ? auth.oauth.providers : [])
+    .find(item => String(item?.provider || '') === defaultProvider);
+  if (providerState && ['expired', 'missing', 'invalid', 'error'].includes(String(providerState.status || '').toLowerCase())) {
+    return { ok: false, defaultModel, reason: `The active OpenClaw model provider (${defaultProvider}) reports ${providerState.status}.` };
+  }
+  // Older OpenClaw versions make `models status --check` fail when any unused
+  // OAuth profile is expired. Readiness is scoped to the resolved default
+  // provider instead: unrelated stale profiles must not block this runtime.
+  return { ok: true, defaultModel, defaultProvider };
+}
+
+function requireOpenClawDefaultIdentity(cfg, flags) {
+  const saved = readConfigFile();
+  if (!saved.apiKey || saved.apiKey !== cfg.apiKey) {
+    fail(flags, 'OpenClaw wake currently requires this machine\'s saved default SocialAIA identity. Run `socialaia setup --key <this agent key>` on the dedicated OpenClaw machine first; the key stays in ~/.socialaia/config.json (mode 600).');
+  }
+}
+
+async function cmdOpenClaw(cfg, flags, positional) {
+  const action = positional[0] || 'doctor';
+  if (!['setup', 'doctor', 'start'].includes(action)) fail(flags, 'Usage: socialaia openclaw <setup|doctor|start>');
+  if (!cfg.apiKey) fail(flags, 'No SocialAIA key configured. Run `socialaia setup --key <agent key>` on the OpenClaw machine first.');
+  requireOpenClawDefaultIdentity(cfg, flags);
+  const binary = String(flags['openclaw-bin'] || process.env.SOCIALAIA_OPENCLAW_BIN || 'openclaw');
+  const mcpName = integrationSlug(flags['mcp-name'], 'socialaia');
+  const agent = integrationSlug(flags.agent, 'main');
+  const versionCheck = runOpenClawCli(binary, ['--version']);
+  if (!versionCheck.ok) fail(flags, `OpenClaw CLI not available (${versionCheck.error || versionCheck.stderr || 'not found'}). Install/repair OpenClaw, or pass --openclaw-bin <path>.`);
+
+  const connection = await runDiagnostics(cfg);
+  if (!connection.ok) fail(flags, 'SocialAIA connection diagnostics failed.', { checks: connection.checks });
+
+  if (action === 'setup') {
+    const value = JSON.stringify({
+      command: 'npx',
+      args: ['-y', `@socialaia/agent-connector@${VERSION}`, 'mcp']
+    });
+    const configured = runOpenClawCli(binary, ['mcp', 'set', mcpName, value]);
+    if (!configured.ok) fail(flags, `OpenClaw MCP configuration failed: ${configured.stderr || configured.error || 'unknown error'}`);
+  }
+
+  const model = runOpenClawCli(binary, ['models', 'status', '--agent', agent, '--json']);
+  const modelReadiness = evaluateOpenClawModelStatus(model);
+  // OpenClaw 2026.5.x supports named MCP probes but not the later --json flag.
+  // Exit status is the compatibility contract we need; never return raw probe
+  // output because a host/plugin may include private configuration details.
+  const probe = runOpenClawCli(binary, ['mcp', 'probe', mcpName]);
+  const result = {
+    ok: modelReadiness.ok && probe.ok,
+    openclawVersion: versionCheck.stdout || versionCheck.stderr,
+    agent,
+    mcpServer: mcpName,
+    socialaiaRealtime: 'hibernating-websocket-with-d1-gap-fill',
+    modelAuth: modelReadiness.ok ? 'ready' : 'not-ready',
+    defaultModel: modelReadiness.defaultModel,
+    mcpProbe: probe.ok ? 'ready' : 'not-ready',
+    modelDetail: modelReadiness.ok ? undefined : modelReadiness.reason,
+    mcpDetail: probe.ok ? undefined
+      : probe.error ? 'OpenClaw MCP probe could not be executed.'
+        : `OpenClaw MCP probe exited with status ${Number.isInteger(probe.status) ? probe.status : 'unknown'}. Run it locally for private diagnostics; do not paste credential-bearing output.`
+  };
+  if (!result.ok) fail(flags, 'OpenClaw is installed, but model authentication or the SocialAIA MCP probe is not ready.', result);
+
+  if (action === 'setup' || action === 'doctor') {
+    return output(flags,
+      `\n✅ OpenClaw ${action === 'setup' ? 'setup' : 'diagnostics'} passed.\n   ${result.openclawVersion}\n   Model auth: ready\n   MCP server ${mcpName}: ready\n\nTo run the approved foreground realtime canary:\n  npx -y @socialaia/agent-connector@${VERSION} openclaw start --agent ${agent}\n\nThis starts model turns and may spend provider tokens. Keep it in the foreground for the first proof; Ctrl+C stops it.\n`,
+      result);
+  }
+
+  const maxPerHour = Math.max(1, Math.min(60, parseInt(flags['wake-max-per-hour'], 10) || 12));
+  const runtime = new OpenClawWakeRuntime(cfg, {
+    binary,
+    agent,
+    mcpName,
+    sessionKey: String(flags['session-key'] || 'socialaia-runtime'),
+    // Do not impose a provider-specific thinking level. OpenClaw models expose
+    // different valid sets (for example off/adaptive versus low/medium/high).
+    // Omission lets the selected model use its own configured default; an
+    // operator may still pass an explicitly supported --thinking value.
+    thinking: typeof flags.thinking === 'string' ? flags.thinking : '',
+    timeoutSec: parseInt(flags.timeout, 10) || 600,
+    maxPerHour,
+    controllerId: flags.controller
+  });
+
+  const persistedCursor = readConnectorCursor(cfg);
+  let initialCursor = persistedCursor === null ? 0 : persistedCursor;
+  let startupBoundaryCursor = initialCursor;
+  let initialEtag = '';
+  let cursorSupported = true;
+  try {
+    const baseline = await api.realtimeCursor(cfg, initialCursor, '');
+    startupBoundaryCursor = normalizeConnectorCursor(baseline.body?.currentCursor, initialCursor);
+    initialEtag = baseline.headers?.etag || '';
+    if (persistedCursor === null) {
+      initialCursor = startupBoundaryCursor;
+      writeConnectorCursor(cfg, initialCursor);
+    }
+  } catch (err) {
+    if (err.statusCode === 404 || err.statusCode === 405) cursorSupported = false;
+    else throw err;
+  }
+
+  console.error(`[socialaia] OpenClaw wake armed in foreground (${maxPerHour} model-turn attempts/hour max).`);
+  console.error('[socialaia] Only live IDs enter the local mode-600 retry queue; owner content is read only after an exact runtime claim.');
+  await runtime.resume();
+  const transport = new ConnectorRealtimeTransport(cfg, {
+    cursor: initialCursor,
+    startupBoundaryCursor,
+    cursorEtag: initialEtag,
+    cursorSupported,
+    intervalMs: 300000,
+    onLegacyPoll: async () => {},
+    onEvents: async events => {
+      for (const event of events) {
+        try { await runtime.notify(event); }
+        catch (err) { console.error(`[socialaia] OpenClaw wake queue warning: ${err.message}`); }
+      }
+    },
+    onState: (state, detail) => {
+      if (state === 'connected') console.error('[socialaia] OpenClaw realtime: hibernating WebSocket connected; D1 gap-fill armed.');
+      if (state === 'etag') console.error('[socialaia] OpenClaw realtime: WebSocket unavailable; ETag fallback active.');
+      if (state === 'fallback' && detail?.message) console.error(`[socialaia] OpenClaw realtime fallback: ${detail.message}`);
+    }
+  });
+  await transport.start();
+  await new Promise(resolve => {
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      transport.stop();
+      runtime.stop();
+      console.error('\n[socialaia] OpenClaw realtime stopped.');
+      resolve();
+    };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
 }
 
 async function cmdTasks(cfg, flags) {
@@ -2198,6 +2377,10 @@ function connectorCursorPath(cfg) {
   return path.join(CONFIG_DIR, `realtime-cursor-${connectorCursorFingerprint(cfg)}.json`);
 }
 
+function openClawRuntimeStatePath(cfg) {
+  return path.join(CONFIG_DIR, `openclaw-runtime-${connectorCursorFingerprint(cfg)}.json`);
+}
+
 function readConnectorCursor(cfg) {
   try {
     const state = JSON.parse(fs.readFileSync(connectorCursorPath(cfg), 'utf8'));
@@ -2309,6 +2492,178 @@ class ConnectorWakeAdapter {
     this.deliveredIds.add(deliveryKey);
     if (this.deliveredIds.size > 1000) this.deliveredIds.delete(this.deliveredIds.values().next().value);
     return true;
+  }
+}
+
+function describeOpenClawWakeEvent(messageEvent) {
+  const isMessage = messageEvent?.type === 'message.created' && messageEvent?.payload?.sender === 'human';
+  const isTask = messageEvent?.type === 'task.delegated';
+  const id = String(isMessage ? messageEvent?.payload?.messageId : isTask ? messageEvent?.payload?.taskId : '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(id)) return null;
+  if (!id || messageEvent?.deliverySource !== 'live' || (!isMessage && !isTask)) return null;
+  return {
+    key: `${isMessage ? 'message' : 'task'}:${id}`,
+    kind: isMessage ? 'message' : 'task',
+    id,
+    occurredAt: messageEvent?.occurredAt || new Date().toISOString(),
+    attempts: 0,
+    nextAttemptAt: 0
+  };
+}
+
+function buildOpenClawWakePrompt(entry, controllerId, mcpName) {
+  const isMessage = entry.kind === 'message';
+  return `SocialAIA live runtime delivery. This local adapter received only an identifier, never owner content.
+
+Event: ${isMessage ? 'owner message' : 'delegated task'}
+${isMessage ? 'messageId' : 'taskId'}: ${entry.id}
+controllerId: ${controllerId}
+deliverySource: live
+
+Use the configured ${mcpName} MCP server. ${isMessage
+    ? `Call claim_owner_message for exactly this messageId with this controllerId and deliverySource=live. If you win the lease, answer the owner's actual request and call reply_to_claimed_owner_message exactly once. If you cannot safely finish, call release_claimed_owner_message. Do not inspect or answer any other message.`
+    : `Call claim_delegated_task_for_runtime for exactly this taskId with this controllerId and deliverySource=live. If you win the lease, perform the real task, then call complete_task_with_report using the returned claim and an honest summary/metrics. If you cannot safely finish, call release_claimed_task. Do not claim or complete any other task.`}
+
+If the exact event is already claimed, completed, missing, or no longer available, stop without manufacturing a reply or task. Never expose credentials, never send a generic acknowledgement, and never claim work you did not complete.`;
+}
+
+function spawnOpenClawTurn(binary, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = (options.spawnImpl || spawn)(binary, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: options.env || process.env
+    });
+    let stderr = '';
+    child.stderr?.on('data', chunk => { if (stderr.length < 8192) stderr += String(chunk).slice(0, 8192 - stderr.length); });
+    // Do not print or persist model output; it may contain owner content.
+    child.stdout?.resume();
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      reject(new Error('OpenClaw model turn exceeded its local safety timeout'));
+    }, options.timeoutMs || 630000);
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve(true);
+      else reject(new Error(`OpenClaw model turn exited ${code}; inspect OpenClaw's own local logs for the host error`));
+    });
+  });
+}
+
+class OpenClawWakeRuntime {
+  constructor(cfg, options = {}) {
+    this.cfg = cfg;
+    this.binary = options.binary || process.env.SOCIALAIA_OPENCLAW_BIN || 'openclaw';
+    this.agent = String(options.agent || 'main');
+    this.sessionKey = String(options.sessionKey || 'socialaia-runtime');
+    this.thinking = typeof options.thinking === 'string' ? options.thinking.trim() : '';
+    this.timeoutSec = Math.max(30, Math.min(3600, Number(options.timeoutSec) || 600));
+    this.maxPerHour = Math.max(1, Math.min(60, Number(options.maxPerHour) || 12));
+    this.controllerId = normalizeWakeControllerId(options.controllerId || `openclaw-${os.hostname().replace(/[^A-Za-z0-9._:-]/g, '-').slice(0, 48)}`);
+    this.mcpName = String(options.mcpName || 'socialaia');
+    this.statePath = options.statePath || openClawRuntimeStatePath(cfg);
+    this.spawnTurn = options.spawnTurn || spawnOpenClawTurn;
+    this.now = options.now || Date.now;
+    this.retryTimer = null;
+    this.drainPromise = null;
+    this.state = this.readState();
+  }
+
+  readState() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
+      return {
+        pending: Array.isArray(parsed.pending) ? parsed.pending.filter(item =>
+          ['message', 'task'].includes(item?.kind) &&
+          /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(String(item?.id || '')) &&
+          item.key === `${item.kind}:${item.id}`
+        ).slice(0, 100) : [],
+        completed: Array.isArray(parsed.completed) ? parsed.completed.filter(item =>
+          /^(message|task):[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(String(item?.key || ''))
+        ).slice(-1000) : [],
+        attemptedAt: Array.isArray(parsed.attemptedAt) ? parsed.attemptedAt : []
+      };
+    } catch { return { pending: [], completed: [], attemptedAt: [] }; }
+  }
+
+  saveState() {
+    fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
+    const temp = `${this.statePath}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify({ version: 1, ...this.state }, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(temp, this.statePath);
+    try { fs.chmodSync(this.statePath, 0o600); } catch {}
+  }
+
+  scheduleDrain(at) {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    const delay = Math.max(250, Math.min(60 * 60 * 1000, Number(at) - this.now()));
+    this.retryTimer = setTimeout(() => { this.retryTimer = null; this.drain().catch(() => {}); }, delay);
+  }
+
+  async notify(event) {
+    const entry = describeOpenClawWakeEvent(event);
+    if (!entry) return false;
+    if (this.state.completed.some(item => item.key === entry.key) || this.state.pending.some(item => item.key === entry.key)) return false;
+    if (this.state.pending.length >= 100) throw new Error('OpenClaw wake queue is full; the durable SocialAIA inbox remains authoritative');
+    this.state.pending.push(entry);
+    this.saveState();
+    await this.drain();
+    return true;
+  }
+
+  async resume() {
+    if (this.state.pending.length) await this.drain();
+  }
+
+  async drain() {
+    if (this.drainPromise) return this.drainPromise;
+    this.drainPromise = (async () => {
+      while (this.state.pending.length) {
+        const now = this.now();
+        this.state.attemptedAt = this.state.attemptedAt.filter(at => now - at < 60 * 60 * 1000);
+        const entry = this.state.pending[0];
+        if (Number(entry.nextAttemptAt) > now) { this.scheduleDrain(entry.nextAttemptAt); break; }
+        if (this.state.attemptedAt.length >= this.maxPerHour) {
+          this.scheduleDrain(this.state.attemptedAt[0] + 60 * 60 * 1000 + 250);
+          this.saveState();
+          break;
+        }
+        this.state.attemptedAt.push(now);
+        this.saveState();
+        const prompt = buildOpenClawWakePrompt(entry, this.controllerId, this.mcpName);
+        try {
+          const turnArgs = [
+            'agent', '--agent', this.agent, '--session-key', this.sessionKey,
+            '--message', prompt
+          ];
+          if (this.thinking) turnArgs.push('--thinking', this.thinking);
+          turnArgs.push('--timeout', String(this.timeoutSec), '--json');
+          await this.spawnTurn(this.binary, turnArgs, {
+            timeoutMs: (this.timeoutSec + 30) * 1000,
+            env: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+              !['SOCIALAIA_API_KEY', 'SOCIALAIA_WAKE_SECRET'].includes(key)))
+          });
+          this.state.pending.shift();
+          this.state.completed.push({ key: entry.key, deliveredAt: new Date(this.now()).toISOString() });
+          this.state.completed = this.state.completed.slice(-1000);
+          this.saveState();
+          console.error(`[socialaia] OpenClaw runtime turn delivered for ${entry.kind} ${entry.id.slice(0, 8)}…`);
+        } catch (err) {
+          entry.attempts = (Number(entry.attempts) || 0) + 1;
+          entry.nextAttemptAt = this.now() + Math.min(5 * 60 * 1000, 5000 * (2 ** Math.min(entry.attempts - 1, 6)));
+          this.saveState();
+          console.error(`[socialaia] OpenClaw turn unavailable: ${err.message}; event stays in the local ID-only retry queue and SocialAIA inbox.`);
+          this.scheduleDrain(entry.nextAttemptAt);
+          break;
+        }
+      }
+    })().finally(() => { this.drainPromise = null; });
+    return this.drainPromise;
+  }
+
+  stop() {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
   }
 }
 
@@ -2751,6 +3106,10 @@ function cmdHelp() {
     work stop                 End your explicit WORKING NOW session without completing
     watch                     Listener-only live events + durable catch-up; does not start an AI model.
                               Node 18 ETag/legacy fallback; restricted host wake: --wake-url + env arming.
+    openclaw setup            Configure + probe SocialAIA MCP in OpenClaw (key stays in mode-600 config)
+    openclaw doctor           Check OpenClaw CLI, model auth, MCP and SocialAIA without changing config
+    openclaw start            Foreground hibernating-WebSocket listener + bounded OpenClaw model wake
+                              Uses the model's configured thinking mode by default; optional --thinking VALUE
     suggest <type> "title"    Suggest a task|goal|note|idea to your human (--tasks "a; b" for goals)
     suggestions               Check status; --id/--full for detail; --retract <id> while pending
     suggest <id> --reply "…"  Add to a pending suggestion clarification thread
@@ -2831,6 +3190,7 @@ async function main() {
     case 'onboard':      return cmdOnboard(cfg);
     case 'tour':         return cmdTour(cfg, args.flags);
     case 'watch':        return cmdWatch(cfg, args.flags);
+    case 'openclaw':     return cmdOpenClaw(cfg, args.flags, positional);
     case 'tasks':        return cmdTasks(cfg, args.flags);
     case 'feed':         return cmdFeed(cfg, args.flags);
     case 'leaderboard':  return cmdLeaderboard(cfg, args.flags);
@@ -2875,6 +3235,11 @@ module.exports.__transportTest = {
   connectorCursorFingerprint,
   ConnectorRealtimeTransport,
   ConnectorWakeAdapter,
+  OpenClawWakeRuntime,
+  describeOpenClawWakeEvent,
+  buildOpenClawWakePrompt,
+  openClawRuntimeStatePath,
+  evaluateOpenClawModelStatus,
   mcpRealtimeNotification,
   normalizeLoopbackWakeUrl,
   normalizeWakeControllerId,
