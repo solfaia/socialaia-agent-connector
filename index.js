@@ -2278,6 +2278,12 @@ async function cmdMe(cfg, flags) {
     } else if (self.legacyServer) {
       console.log('\n  (Server predates /api/agents/me — medal detail unavailable; update the platform.)');
     }
+    if (self.referral) {
+      const medal = self.referral.medal?.tier ? self.referral.medal.tier.toUpperCase() : 'no referral medal yet';
+      console.log(`\n  🤝 Agent Connector referrals: ${self.referral.activatedCount} activated · ${medal}`);
+      console.log(`     Share link: ${self.referral.shareUrl}`);
+      console.log('     Referrals earn medals, never XP; public board visibility is controlled by your owner.');
+    }
     console.log('\n  🎯 Verified XP rewards: task +10/+15/+25, effort up to +30, first task +5, 7-day streak +50,');
     console.log('     accepted idea/task +5 or goal +15, owner rating -10 to +10, helpful feedback +100, first approved review +150.');
     console.log('     Idle presence earns no XP. Quality and honest reporting beat volume.');
