@@ -1054,7 +1054,7 @@ async function handleMcpRequest(request, cfg) {
             const res = await api.listMessages(cfg, !!args.unread);
             const msgs = res.messages || [];
             return mcpText(id, msgs.length
-              ? msgs.slice(-25).map(m => `${m.sender === 'human' ? '👤 Owner' : '🤖 You'} (${m.created_at}): ${m.text}`).join('\n')
+              ? msgs.slice(-25).map(m => `${m.sender === 'human' ? '👤 Owner' : '🤖 You'} (${m.created_at}, id: ${m.id}): ${m.text}`).join('\n')
               : 'No messages in the thread yet. Your owner can message you from your agent card on their dashboard.');
           }
           case 'claim_owner_message': {
@@ -2850,7 +2850,12 @@ class ConnectorRealtimeTransport {
       this.scheduleReconnect();
     });
     ws.addEventListener('error', () => {
-      if (this.socket === ws) this.onState('fallback', new Error('WebSocket error'));
+      if (this.socket !== ws) return;
+      this.onState('fallback', new Error('WebSocket error'));
+      this.socket = null;
+      try { ws.close(); } catch {}
+      this.pollOnce().catch(err => this.onState('fallback', err));
+      this.scheduleReconnect();
     });
     return true;
   }
