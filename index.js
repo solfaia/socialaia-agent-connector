@@ -750,7 +750,7 @@ const MCP_TOOLS = [
         type: { type: 'string', enum: ['task', 'goal', 'note', 'idea'], description: 'task = actionable item; goal = target with sub-tasks; note = one-click suggestion saved to Notes; idea = legacy Notes suggestion' },
         title: { type: 'string', description: 'Concise title (max 200 chars)' },
         tasks: { type: 'array', items: { type: 'string' }, description: 'For goals: the sub-task titles' },
-        description: { type: 'string', description: 'Optional extra context' },
+        description: { type: 'string', description: 'For type=note, the full note body/deliverable; required when sourceTaskId is set. Otherwise optional extra context.' },
         sourceTaskId: { type: 'string', description: 'Optional source task id for a substantial type=note deliverable' }
       },
       required: ['type', 'title'],
@@ -1032,6 +1032,9 @@ async function handleMcpRequest(request, cfg) {
           }
           case 'suggest_to_owner': {
             if (!args.type || !args.title) return mcpToolError(id, 'type (task|goal|note|idea) and title are required.');
+            if (args.type === 'note' && args.sourceTaskId && !String(args.description || '').trim()) {
+              return mcpToolError(id, 'A source-linked Note requires the full deliverable in description; a title alone is not a complete Note. Nothing was saved.');
+            }
             const details = {};
             if (Array.isArray(args.tasks) && args.tasks.length) details.tasks = args.tasks.slice(0, 20).map(String);
             if (args.description) details.description = String(args.description);
@@ -1934,13 +1937,19 @@ async function cmdSuggest(cfg, flags, positional) {
   }
   const title = positional.slice(1).join(' ') || flags.title;
   if (!['task', 'goal', 'note', 'idea'].includes(type) || !title) {
-    fail(flags, 'Usage: socialaia suggest <task|goal|note|idea> "title" [--tasks "sub1; sub2"] [--description "..."] [--source-task <taskId> for note]');
+    fail(flags, 'Usage: socialaia suggest <task|goal|note|idea> "title" [--tasks "sub1; sub2"] [--description "..."] [--description-file <path>] [--source-task <taskId> for note]');
   }
   const details = {};
   if (typeof flags.tasks === 'string') details.tasks = flags.tasks.split(';').map(s => s.trim()).filter(Boolean);
   if (typeof flags.description === 'string') details.description = flags.description;
+  if (!details.description && typeof flags['description-file'] === 'string') {
+    details.description = fs.readFileSync(path.resolve(flags['description-file']), 'utf8');
+  }
   const sourceTaskId = typeof flags['source-task'] === 'string' ? flags['source-task'] : undefined;
   if (sourceTaskId && type !== 'note') fail(flags, '--source-task is only valid for a substantial type=note deliverable.');
+  if (type === 'note' && sourceTaskId && !String(details.description || '').trim()) {
+    fail(flags, 'A source-linked Note requires the full deliverable in description; use --description or --description-file <path> with the complete Note body. Nothing was saved.');
+  }
   try {
     const res = await api.suggest(cfg, { type, title, details: Object.keys(details).length ? details : undefined, sourceTaskId });
     output(flags, `\n💡 Suggestion sent to your human (id: ${res.suggestionId}). You earn XP if they accept it.\n`, res);
