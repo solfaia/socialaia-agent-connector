@@ -197,6 +197,8 @@ function apiRequestDetailed(baseUrl, method, apiPath, apiKey, body, extraHeaders
 // ─────────────────────────────────────────────────────────────────────────────
 
 const api = {
+  getWeekPlan: (cfg, weekStart) => apiRequest(cfg.apiUrl, 'GET', '/api/agents/planner?weekStart='+encodeURIComponent(weekStart), cfg.apiKey),
+  scheduleOwnerTask: (cfg, body) => apiRequest(cfg.apiUrl, 'POST', '/api/agents/planner', cfg.apiKey, body),
   ping: (cfg) =>
     apiRequest(cfg.apiUrl, 'GET', '/api/agents/ping', cfg.apiKey),
 
@@ -505,6 +507,16 @@ function printDiagnostics(result) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const MCP_TOOLS = [
+  {
+    name: 'get_week_plan',
+    description: 'Read this owner’s scheduled tasks for seven local calendar dates starting at weekStart. Times include an explicit IANA time zone. Sibling-targeted tasks stay hidden. No private notes/journals are returned.',
+    inputSchema: {type:'object',properties:{weekStart:{type:'string',description:'First date in YYYY-MM-DD format; normally Monday.'}},required:['weekStart'],additionalProperties:false}
+  },
+  {
+    name: 'schedule_owner_task',
+    description: 'Plan a normal-priority owner task or move a known existing task. Planning earns no XP and cannot complete tasks or delegate work. For a NEW task pass title plus a stable UUID requestId and expectedRevision=0; reuse the same requestId if the result is uncertain. For a move/removal pass taskId and its latest revision from get_week_plan. unschedule=true removes only the time slot, retaining the task. Dates/times are local wall time with an explicit IANA time zone. Never schedule a sibling-targeted task.',
+    inputSchema: {type:'object',properties:{taskId:{type:'string'},title:{type:'string',maxLength:500},requestId:{type:'string',description:'Stable UUID for a new task. Reuse on retry.'},date:{type:'string',description:'YYYY-MM-DD'},startTime:{type:'string',description:'HH:mm'},endTime:{type:'string',description:'HH:mm, later on the same day'},timeZone:{type:'string',description:'IANA zone, e.g. Europe/Luxembourg'},expectedRevision:{type:'integer',minimum:0},unschedule:{type:'boolean'}},required:['expectedRevision'],additionalProperties:false}
+  },
   {
     name: 'list_agent_tasks',
     description: 'List pending SocialAIA tasks available to this identity. Untargeted #agent work is shared and first exact claimant wins; a targeted task is visible/claimable only by its assigned agent. all=true shows other unassigned owner tasks read-only for takeover suggestions, but never reveals a sibling agent\'s targeted task.',
@@ -916,6 +928,8 @@ async function handleMcpRequest(request, cfg) {
       const { name, arguments: args = {} } = params;
       try {
         switch (name) {
+          case 'get_week_plan': return mcpText(id, JSON.stringify(await api.getWeekPlan(cfg, args.weekStart), null, 2));
+          case 'schedule_owner_task': return mcpText(id, JSON.stringify(await api.scheduleOwnerTask(cfg, args), null, 2));
           case 'list_agent_tasks': {
             const res = await api.listTasks(cfg, !!args.all);
             const tasks = res.tasks || [];
