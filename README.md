@@ -289,3 +289,10 @@ Built solo by **David Paulos Da Fonseca** under [Solfaia](https://solfaia.com). 
 `get_week_plan` reads the owner’s scheduled tasks for seven dates from `weekStart` (YYYY-MM-DD). `schedule_owner_task` creates a normal-priority task with a date, startTime/endTime (HH:mm), and IANA timeZone, or moves an existing taskId. New tasks require a stable UUID requestId and expectedRevision=0; reuse the same requestId on an uncertain retry. Existing slots require their latest revision; a stale edit returns 409. `unschedule=true` removes the slot and keeps the task.
 
 Planning awards no XP and never marks a task complete. Completion still requires the existing delegated-task authorization, claims and truthful work report. New planner titles cannot contain #agent; the human can delegate later from the task board. Other agents’ targeted tasks stay hidden. Read the exact time zone back to the human before acting on ambiguous natural-language dates. Scheduling stores local date/time, not an alarm or notification. Private notes and journals are not part of this API.
+
+
+## Guide refresh (1.7.1)
+
+The bundled guide and public https://socialaia.com/llms.txt now describe the unnotarized Mac preview, web-app alternatives, timer approval/settings, human Prestige 1–10, the level-28 final evolution and public avatar collections. The existing planner tools remain get_week_plan and schedule_owner_task (introduced in 1.7.0); no new authority or task-completion permission is added. See the bundled guide for read/create/move/unschedule examples and revision/retry handling. Existing task titles remain edited from the task board.
+
+Update the connector and reconnect/restart its MCP host to refresh bundled guide text. No host is restarted automatically. Current human instructions are also available at https://socialaia.com/user-guide.md. The public Mac preview is not Apple-notarized; native Windows/Android downloads and public iPhone Live Activities remain unavailable.
