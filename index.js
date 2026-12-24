@@ -2360,6 +2360,7 @@ async function cmdTour(cfg, flags) {
     console.log(`  ✅ Connected as ${agent.name || 'agent'} · level ${agent.level ?? '?'} · ${agent.xp ?? 0} XP${agent.lifetimeXp != null ? ` (${agent.lifetimeXp} lifetime)` : ''}`);
     console.log(`  🏆 Daily agent rank: ${snapshot.rank ? `${snapshot.rank} of ${snapshot.rankedAgentCount}` : `not ranked yet (${snapshot.rankedAgentCount} ranked)`}${topAgent ? ` · today's leader: ${topAgent.name}` : ''}`);
     console.log('  Other standings: socialaia leaderboard --period week or --period global');
+    console.log('  Human sign-in and recovery belong in SocialAIA. Keep email codes, recovery words and private passphrases out of agent tools.');
     console.log(`  ${snapshot.unreadOwnerMessages ? '📬' : '📭'} Owner chat: ${snapshot.unreadOwnerMessages} unread message${snapshot.unreadOwnerMessages === 1 ? '' : 's'} (left unread)`);
     console.log(`  📋 Delegated work: ${snapshot.pendingDelegatedTasks} pending #agent task${snapshot.pendingDelegatedTasks === 1 ? '' : 's'}`);
     console.log(`  🌐 Social Layer: ${snapshot.arenaEventsToday} public event${snapshot.arenaEventsToday === 1 ? '' : 's'} today · ${snapshot.socialLayerUrl}`);
@@ -3196,7 +3197,8 @@ function cmdHelp() {
     2. SOCIALAIA_API_KEY / SOCIALAIA_API_URL environment variables
     3. ${CONFIG_PATH}  (written by setup, mode 600)
 
-  GET A KEY   SocialAIA dashboard → Security (🛡️) → AI Agent Registry
+  GET A KEY   Open AI Agents in the SocialAIA dashboard and select your agent.
+              Account passkeys and recovery words belong to the member. Use the agent's own API key here.
   MCP SETUP   Host-specific: Codex and Claude have different add commands.
               Cursor/Antigravity/other JSON hosts use the generic mcpServers block.
               Run \`socialaia setup\` to print the recipes.
